@@ -36,12 +36,103 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.68-dev**.
+Installed development build: **0.4.97-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 4fbc847395d345035c24970398f8fd81c5d461c7 -->
+<!-- HASS-STUDIO-SOURCE: 4a220929222edef58b821cdad65c681ec044e5c1 -->
+
+### 0.4.97-dev — od 0.4.68-dev
+
+**Nowe funkcje**
+- 18A.14 improve readout ergonomics and keyboard accessibility
+- 18A.13 explicit atomic editor readout migration
+- 18A.12 native EV readout migration and scoped panel replacement
+- 18A.11 inverter readout adapter and version-scoped panel replacement
+- 18A.10 transactional readout migration foundation
+- 18A.9 independent readout and appearance clipboard
+- 18A.8 universal progressive readout inspector
+- 18A.7 independent designer readout selection and drag
+- 18A.6 independent readout geometry and preserved electrical port frames
+
+**Poprawki**
+- align geometry regression gate and harden inverter migration edge cases
+- complete 18A.10 persistent panel migration and transitional readout append
+- retain explicit inspector dependency gate with clipboard defaults
+- restore inspector syntax, scope disclosure state and clear field errors
+- preserve cursor contract and flush final readout pointer coordinates
+- deterministic Polish readout decimal separator in minimal ICU environments
+- safely render missing converter efficiency and SOC; reproduce historical failure
+- reject ambiguous IDs and bound splitter lifecycle resources
+- restore card lifecycle and reject malformed layout records safely
+
+**Refaktoryzacja**
+- isolate editor routing from inherited card adapter
+- order module initialization and bind core dependencies explicitly
+- isolate diagnostic configuration from presentation
+- separate storage data model and SVG renderer
+- separate inverter model from SVG renderer
+- extract electrical wiring geometry from logical topology
+- centralize compatibility policy and single production render hook
+- consolidate electrical escaping and shared viewer labels
+- centralize numeric policies and precision; fix grid test dependency
+- centralize electrical optional values and entity IDs without semantic changes
+- share viewer camera and observer lifecycle
+- share custom viewer presentation while preserving legacy empty behavior
+
+**Wydajność**
+- 18A.15 reuse effective readouts and bound text sanitation; add quality gates
+- lazy per-editor entity metadata index and bounded search
+- isolate drag drafts and repaint indexed SVG once per frame
+- share normalized layout and flow within a single render
+- skip electrical solver for disabled diagnostics
+
+**Pozostałe zmiany**
+- 18A.5: load readout dependencies in source-only regression fixtures and reuse formatters
+- 18A.5: shared passive SVG readout layer and per-instance visual state
+- 18A.4: optional visual threshold rules and isolated hysteresis state
+- 18A.3: harden numeric provenance and verify real AC/DC scope isolation
+- 18A.3: shared typed readout resolver and scoped existing balance observations
+- 18A.2: harden saved identity and exercise history and inactive readout parity
+- 18A.2: introduce lossless universal readout model and regression gates
+
+**Dokumentacja, testy i narzędzia**
+- cover migration launcher callbacks and independent editor bootstrap
+- compare signed zero as equivalent SVG coordinates
+- synchronize 18A.11 development version metadata
+- classify explicit readout inspector escaping dependencies
+- load shared geometry dependencies in isolated connection and wire fixtures
+- check extracted pellet geometry in its new owner
+- retain historical outline assertions after shared geometry extraction
+- preserve existing legacy DC migration graph count and require zero resolver overhead
+- recognize exact 18A.2 readout copy change in controller integrity gate
+- finalize 18A.1 scope and retain schema v1
+- audit 18A.1 universal readouts and proposed migration contract
+- use first historical analyzer revision and verify identical runtime baseline
+- close architecture audit with historical inventory and compatibility gate
+- verify cumulative electrical architecture and headless solver parity
+- cover historical diagnostic crash even with balance disabled
+- load diagnostic configuration in legacy VM fixtures (2/2)
+- load diagnostic configuration in legacy VM fixtures (1/2)
+- update render harnesses and developer preview
+- migrate geometry consumers in regression harnesses without relaxing assertions
+- classify existing layout readout-scale dependency
+- inventory architecture and guard module dependencies
+- cumulative pre-J3 quality gate and audit notes
+- verify compatibility matrix and automatic Warmwasser parity
+- update compatibility harnesses for independent policy and render ownership
+- compare helper semantics with production baseline and bump version
+- ... i 14 dalszych zmian
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić falownik: encje HA, TEST 0/puste, MPPT oraz odczyty SVG.
+- Porównać bilans AC/DC oraz kierunki przepływów z poprzednią wersją.
+- Sprawdzić wyświetlanie SVG, animacje i połączenia urządzeń.
+
+---
 
 ### 0.4.68-dev — od 0.4.67-dev
 
