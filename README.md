@@ -36,12 +36,37 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.97-dev**.
+Installed development build: **0.4.101-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 4a220929222edef58b821cdad65c681ec044e5c1 -->
+<!-- HASS-STUDIO-SOURCE: 2ba4a2e4a633a2d7eb06498b65074020facd060f -->
+
+### 0.4.101-dev — od 0.4.97-dev
+
+**Nowe funkcje**
+- 18A.15.4 optional conversion efficiency and AC estimate provenance
+- 18A.15.3 share versioned inverter AC estimates across balance and readouts
+
+**Poprawki**
+- audit AC charge policy for disconnected paths and authoritative measurements
+- 18A.15.5A require explicit AC battery charging permission and reject false zero DC flows
+- 18A.15.5 separate inverter activity and independently observed DC storage flow
+- 18A.15.1 migrate historical test alias explicitly
+
+**Dokumentacja, testy i narzędzia**
+- audit explicit inverter API additions and exercise efficiency inspector controls
+- instrument historical and current flow signatures without weakening counters
+- verify migration card type contract for production and historical alias
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić falownik: encje HA, TEST 0/puste, MPPT oraz odczyty SVG.
+- Porównać bilans AC/DC oraz kierunki przepływów z poprzednią wersją.
+
+---
 
 ### 0.4.97-dev — od 0.4.68-dev
 

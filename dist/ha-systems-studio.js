@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.97-dev';
+const VERSION = '0.4.101-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.97-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.101-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -3523,6 +3523,34 @@ const HASSStudioInverter=(()=>{
      dc_dc_efficiency_percent:percent(c.dc_dc_efficiency_percent)
    }:legacy.conversion(raw);
  };
+ // A blank field removes the assumption; invalid input never overwrites it.
+ const setConversionEfficiency=(node,key,value)=>{
+   if(node?.type!=='inverter'||!['dc_ac_efficiency_percent','dc_dc_efficiency_percent'].includes(key)||
+     typeof value!=='string'||(key==='dc_dc_efficiency_percent'&&kind(node)!=='hybrid'))return false;
+   const text=value.trim(),number=text===''?null:percent(text);
+   if(text!==''&&(!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(text)||number===null))return false;
+   const current=conversion(node);
+   if(current[key]===number)return true;
+   const raw=node.inverter||(node.inverter=defaults());
+   raw.conversion={...current,[key]:number};
+   return true;
+ };
+ // Localized, fixed vocabulary. No user-provided strings enter SVG titles.
+ const acDescription=(observation,language='pl')=>{
+   const pl=language==='pl';
+   if(observation?.reason==='converter_ac_charge_no_path')return pl?
+     'Ładowanie wymaga połączenia AC — brak podłączonego źródła AC.':
+     'Charging requires an AC connection — no connected AC source.';
+   if(observation?.reason==='converter_ac_charge_forbidden')return pl?
+     'Ładowanie z AC niedozwolone — niewystarczająca moc PV lub pobór AC.':
+     'AC charging forbidden — insufficient PV power or AC import.';
+   if(observation?.source==='estimated')return observation.losses_omitted?
+     (pl?'Moc szacowana — nie uwzględnia wszystkich strat konwersji.':'Estimated power — not all conversion losses are included.'):
+     (pl?'Moc szacowana — uwzględnia ustawioną sprawność konwersji.':'Estimated power — uses configured conversion efficiency.');
+   if(observation?.source==='measured')return pl?'Pomiar Home Assistant (AC)':'Home Assistant measurement (AC)';
+   if(observation?.source==='simulated')return pl?'Wartość TEST (AC)':'TEST value (AC)';
+   return pl?'Brak danych AC':'No AC data';
+ };
  const runtimeHybrid=(raw,node)=>{
    if(raw.kind==='grid_tied'&&raw.conversion?.pv_observation_enabled===true)
      return {schema_version:1,enabled:true,pv_ports:Array(MAX_INPUTS).fill('')};
@@ -3553,6 +3581,7 @@ const HASSStudioInverter=(()=>{
     show_extra:raw.show_extra===true,extra_position:raw.extra_position==='left'?'left':'right',
     rated_kw:clamp(raw.rated_kw,.1,500,10),production_threshold_w:clamp(raw.production_threshold_w,0,1000,10),
     positive_power:raw.positive_power!==false,export_allowed:raw.export_allowed!==false,
+    ...(Object.hasOwn(raw,'ac_charge_allowed')?{ac_charge_allowed:raw.ac_charge_allowed===true}:{}),
     panel_title:String(raw.panel_title??'Parametry falownika').slice(0,46),
     panel_rows:panelRows(raw,node),
     entities:parameters.entities(parameters.core,raw.entities),
@@ -3670,15 +3699,27 @@ const HASSStudioInverter=(()=>{
    }
    return {enabled:true,terminals,errors};
  };
- const data=(node,h)=>{
+ const data=(node,h,acObservation=null)=>{
    const c=normalize(node),resolved=HASSStudioInverterReadings.resolve(node,h,c);
-   const {power,temperature,alarm,status,inputs,manual}=resolved;
+   const {temperature,alarm,status,inputs,manual}=resolved;
+   const power=acObservation?acObservation.kw:resolved.power;
    const fault=alarm==='alarm'||status==='fault';
    const generating=power===null?null:((c.positive_power?power:-power)*1000>c.production_threshold_w);
    // An explicit, recognized operating status controls only the SVG state.
    // Neither status nor alarm rewrites measured AC power or the energy balance.
-   const state=fault?'alarm':status!==null&&status!=='auto'?status:
-     generating===null?'unknown':generating?'generating':'standby';
+   // The versioned render context separates PV generation, AC exchange
+   // and validated battery DC transfer. The legacy two-argument API keeps
+   // its historical state and measured AC is never altered.
+   const threshold=c.production_threshold_w;
+   const pvGenerating=!!acObservation&&!c.conversion.pv_absent&&inputs.some(q=>
+     q.status==='ok'&&Number.isFinite(q.watts)&&q.watts>threshold);
+   const exchanging=!!acObservation&&(
+     Number.isFinite(power)&&Math.abs(power)*1000>threshold||
+     Number.isFinite(acObservation.battery_kw)&&Math.abs(acObservation.battery_kw)*1000>threshold);
+   const state=fault?'alarm':['converter_ac_charge_forbidden','converter_ac_charge_no_path'].includes(acObservation?.reason)?'model_error':
+     status!==null&&status!=='auto'?status:
+     generating||pvGenerating?'generating':exchanging?'active':
+     generating===null?'unknown':'standby';
    return {c,power,temperature,fault,generating,inputs,manual,state};
  };
  const labelFor=row=>row.label||'Encja';
@@ -3715,7 +3756,7 @@ const HASSStudioInverter=(()=>{
    const d=data(node,h);
    return d.c.panel_rows.map((row)=>({...row,label:labelFor(row),reading:readingFor(row,d,h)}));
  };
- return Object.freeze({MAX_INPUTS,MAX_ROWS,parameters,defaultInput,defaultRow,hybridDefaults,converterDefaults,normalizeConverter,normalizeHybrid,defaults,normalize,kind,conversion,savedConfig,selectKind,dcTerminals,data,panelData,readingFor,labelFor});
+ return Object.freeze({MAX_INPUTS,MAX_ROWS,parameters,defaultInput,defaultRow,hybridDefaults,converterDefaults,normalizeConverter,normalizeHybrid,defaults,normalize,kind,conversion,savedConfig,selectKind,setConversionEfficiency,acDescription,dcTerminals,data,panelData,readingFor,labelFor});
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=HASSStudioInverter;
 
@@ -3762,8 +3803,8 @@ const HASSStudioInverterRenderer=(()=>{
    return {x:c.show_extra&&c.extra_position==='left'?-side:0,y:0,
      width:w+side,height:lower,centerX:75,labelY:lower+15,readingY:lower+29};
  };
- const render=(node,h,universal=false)=>{
-   const d=data(node,h),c=d.c,suppressed=migrated(node,universal);
+ const render=(node,h,universal=false,acObservation=null,language='pl')=>{
+   const d=data(node,h,acObservation),c=d.c,suppressed=migrated(node,universal);
    const showExtra=c.show_extra&&!suppressed,offset=suppressed?leftOffset(c):0;
    let source=typeof HASSStudioIconTemplates!=='undefined'?HASSStudioIconTemplates.inverter:null;
    if(!source)return '<rect width="150" height="150" fill="#99a"/>';
@@ -3771,19 +3812,20 @@ const HASSStudioInverterRenderer=(()=>{
    const rowMarkup=shown.map(svgRow).join('')+
      (d.inputs.filter(x=>x.visible).length>3?'<text x="194" y="147" text-anchor="end" fill="#79d5fc" font-size="7">więcej…</text>':'');
    source=HASSStudioSvg.inject(source,{'inv-pv-rows':rowMarkup,'inv-extra-panel':showExtra?extra(d,h):''});
-   const led=d.state==='generating'?'#4cd6ff':d.state==='standby'?'#ff9b32':
-     d.state==='alarm'?'#f04444':'#7e929f';
-   const screen=HASSStudioSvg.parameterBindings(parameters.core,{ac_power:d.power},{ac_power:kw});
+   const led=d.state==='generating'||d.state==='active'?'#4cd6ff':d.state==='standby'?'#ff9b32':
+     d.state==='alarm'||d.state==='model_error'?'#f04444':'#7e929f';
+   const screen=HASSStudioSvg.parameterBindings(parameters.core,{ac_power:d.power},{ac_power:v=>acObservation?.source==='estimated'&&v!==null?'≈ '+kw(v):kw(v)});
    source=HASSStudioSvg.apply(source,{...screen,
      'inv-led':{fill:led},'inv-led-glow':{fill:led},
-     'inv-alert':{visibility:d.fault?'visible':'hidden'}});
+     'inv-alert':{visibility:d.fault||d.state==='model_error'?'visible':'hidden'}});
    source=HASSStudioReadoutScale.namedGroup(source,'inverter-display',150,110,c.display_scale);
    const prefix='ssinv'+String(node?.id||'preview').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,24)+'-';
    const content=HASSStudioSvg.namespaceIds(source,prefix);
    const extraWidth=showExtra?Math.ceil(PANEL_WIDTH*c.extra_scale)+10:0;
    const left=showExtra&&c.extra_position==='left'?-extraWidth:0;
    const bottom=showExtra?Math.max(300,65+panelHeight(c)*c.extra_scale+10):300;
-   return '<svg'+(offset?' x="'+offset+'"':'')+' width="'+(150+extraWidth/2)+'" height="'+(bottom/2)+'" viewBox="'+left+' 0 '+(300+extraWidth)+' '+bottom+'" preserveAspectRatio="xMinYMin meet">'+content+'</svg>';
+   return '<svg'+(offset?' x="'+offset+'"':'')+' width="'+(150+extraWidth/2)+'" height="'+(bottom/2)+'" viewBox="'+left+' 0 '+(300+extraWidth)+' '+bottom+'" preserveAspectRatio="xMinYMin meet">'+
+     (acObservation?.source==='estimated'||d.state==='model_error'?'<title>'+esc(HASSStudioInverter.acDescription(acObservation,language))+'</title>':'')+content+'</svg>';
  };
  return Object.freeze({geometry,bodyGeometry,render,fmt,panelHeight,leftOffset});
 })();
@@ -4478,7 +4520,7 @@ const HASSStudioEnergyConverter=(()=>{
   // AC>0 when exporting. Sum of injections + nonnegative loss = 0.
   const evaluate=({pv_kw,battery_kw,ac_kw,ac_source='missing',
     ac_mode='auto',efficiency_percent=null,battery_efficiency_percent=null,
-    tolerance_kw=.05,rated_kw=null})=>{
+    tolerance_kw=.05,rated_kw=null,allowUnspecifiedEfficiency=false,allowACCharge=true})=>{
     const eta=finite(efficiency_percent)&&efficiency_percent>0&&
       efficiency_percent<=100?efficiency_percent/100:null;
     const etaBattery=finite(battery_efficiency_percent)&&
@@ -4490,20 +4532,29 @@ const HASSStudioEnergyConverter=(()=>{
     if(!inputValid)return {status:'missing',reason:'converter_missing_dc_observation',
       pv_kw:valid(pv_kw)?pv_kw:null,battery_kw:valid(battery_kw)?battery_kw:null,
       ac_kw:direct,ac_source,loss_kw:null,efficiency_observed:null};
+    // The same net DC requirement drives estimation and policy validation.
+    const inputDC=round(pv_kw+Math.max(0,-battery_kw)*(etaBattery??1)-
+      Math.max(0,battery_kw)/(etaBattery??1));
+    // Configured conversion efficiencies are assumptions for estimates only.
+    // Measured/simulated AC is authoritative; use its observed sign and
+    // raw conservation, never an assumed DC/DC efficiency to reject it.
+    const deficit=direct===null?inputDC< -1e-6:pv_kw-battery_kw< -tolerance_kw;
+    if(!allowACCharge&&battery_kw>1e-6&&(deficit||direct!==null&&direct< -1e-6))
+      return {status:'invalid',reason:'converter_ac_charge_forbidden',pv_kw,battery_kw,
+        ac_kw:direct,ac_source:direct===null?'missing':ac_source,
+        loss_kw:null,efficiency_observed:null};
     let ac=direct;
     let source=ac===null?'missing':ac_source;
     if(ac===null){
-      if(eta===null)return {status:'missing',reason:'converter_efficiency_or_ac_missing',
+      if(eta===null&&!allowUnspecifiedEfficiency)return {status:'missing',reason:'converter_efficiency_or_ac_missing',
         pv_kw,battery_kw,ac_kw:null,ac_source:'missing',loss_kw:null,efficiency_observed:null};
-      // A DC-coupled battery requires a separate explicit DC/DC efficiency.
-      // Never assume 100% efficiency between battery and inverter.
-      if(battery_kw!==0&&etaBattery===null)
+      // Unspecified efficiencies may only be omitted by the versioned
+      // estimator. They are never presented as measured 100% efficiency.
+      if(battery_kw!==0&&etaBattery===null&&!allowUnspecifiedEfficiency)
         return {status:'missing',reason:'converter_battery_efficiency_missing',
           pv_kw,battery_kw,ac_kw:null,ac_source:'missing',loss_kw:null,
           efficiency_observed:null};
-      const inputDC=round(pv_kw+Math.max(0,-battery_kw)*(etaBattery??1)-
-        Math.max(0,battery_kw)/(etaBattery??1));
-      ac=inputDC>=0?round(inputDC*eta):round(inputDC/eta);
+      ac=inputDC>=0?round(inputDC*(eta??1)):round(inputDC/(eta??1));
       source='estimated';
     }
     if(!valid(ac))return {status:'invalid',reason:'converter_invalid_ac_power',
@@ -4518,10 +4569,12 @@ const HASSStudioEnergyConverter=(()=>{
       return {status:'unresolved',reason:'converter_unresolved_losses',pv_kw,battery_kw,
         ac_kw:ac,ac_source:source,loss_kw:null,efficiency_observed:null,
         measurement_residual_kw:loss};
-    const eff=input>0?round(100*output/input):input===0&&output===0?null:0;
+    const omitted=allowUnspecifiedEfficiency&&source==='estimated'&&(eta===null||battery_kw!==0&&etaBattery===null);
+    const eff=omitted?null:input>0?round(100*output/input):input===0&&output===0?null:0;
     return {status:source==='estimated'?'estimated':'valid',reason:null,
       pv_kw,battery_kw,ac_kw:ac===0?0:ac,ac_source:source,
-      loss_kw:Math.max(0,loss),efficiency_observed:eff,
+      loss_kw:omitted?null:Math.max(0,loss),efficiency_observed:eff,
+      ...(omitted?{losses_omitted:true}:{}),
       efficiency_assumed:source==='estimated'?efficiency_percent:null,
       battery_efficiency_assumed:source==='estimated'&&battery_kw!==0?
         battery_efficiency_percent:null,
@@ -4529,16 +4582,37 @@ const HASSStudioEnergyConverter=(()=>{
       battery_injection_kw:battery_kw===0?0:battery_kw,
       ac_injection_kw:ac===0?0:ac,
       provenance:{pv:'observed',battery:'calculated',ac:source,
-        losses:source==='estimated'?'estimated':'calculated'}};
+        losses:omitted?'unknown':source==='estimated'?'estimated':'calculated'}};
+  };
+  // PV-only AC estimation uses the same conversion formula as hybrid
+  // devices; an AC-coupled battery never enters this calculation.
+  const gridPower=(node,h,c,direct)=>{
+    if(direct.kw!==null||c.kind!=='grid_tied'||c.hybrid?.converter?.enabled===true)return direct;
+    const inputs=HASSStudioInverterReadings.resolve(node,h,c).inputs;
+    if(inputs.some(q=>q.required&&q.watts===null||q.status==='warning'||q.status==='invalid'))return direct;
+    const observed=inputs.filter(q=>finite(q.watts));
+    if(!observed.length)return direct;
+    const result=evaluate({pv_kw:round(observed.reduce((sum,q)=>sum+q.watts/1000,0)),
+      battery_kw:0,ac_kw:null,efficiency_percent:c.conversion?.dc_ac_efficiency_percent,
+      rated_kw:c.rated_kw,allowUnspecifiedEfficiency:true});
+    return result.status==='estimated'?{kw:c.positive_power?result.ac_kw:-result.ac_kw,
+      source:result.ac_source,losses_omitted:result.losses_omitted===true}:direct;
   };
   const integrate=({nodes,keyGroup,topology,topologyIndex,autoStoragePorts,
-    dc_terminals,warnings,tolerance_kw})=>{
+    dc_terminals,warnings,tolerance_kw,inverterPower=null,estimateEligible=null,connections=[]})=>{
     const transfers=[],portCache=new Map(),getPorts=n=>{
       if(!portCache.has(n.id))portCache.set(n.id,new Map(
         HASSStudioEnergyTopology.ports(n).map(p=>[p.id,p])));
       return portCache.get(n.id);
     };
     const netFor=(n,p)=>p?keyGroup.get(HASSStudioEnergyTopology.busKey(n.id,p)):null;
+    const invalidIds=new Set(topology.errors.map(e=>e.connection));
+    const invalidEndpoints=new Map();
+    if(inverterPower)for(const cable of connections)if(cable.type==='electric'&&invalidIds.has(cable.id))
+      for(const endpoint of [cable.energy_start,cable.energy_end])if(endpoint?.node_id){
+        if(!invalidEndpoints.has(endpoint.node_id))invalidEndpoints.set(endpoint.node_id,new Set());
+        invalidEndpoints.get(endpoint.node_id).add(endpoint.port_id);
+      }
     const candidates=nodes.filter(n=>n.type==='inverter').map(n=>({
       node:n,c:HASSStudioInverter.normalize(n)
     })).filter(x=>x.c.hybrid?.enabled===true&&active(x.c.hybrid.converter));
@@ -4568,8 +4642,13 @@ const HASSStudioEnergyConverter=(()=>{
         pv_kw:null,battery_kw:null,ac_kw:null,loss_kw:null,
         ac_source:'missing',pv_source:'missing',battery_source:'missing',
         ac_network_id:null,battery_network_id:null};
+      let independent=null;
+      const chargeAllowed=!inverterPower||c.ac_charge_allowed===true;
       const fail=reason=>{
-        transfers.push({...base,status:'missing',reason});
+        transfers.push({...base,status:'missing',reason,...(independent?{
+          battery_kw:independent.kw,battery_source:independent.source,
+          battery_network_id:batteryGroup.id,battery_boundary_kw:independent.kw,
+          battery_boundary_source:'calculated'}:{})});
         warnings.push({reason,node_id:node.id});
       };
       const ports=getPorts(node),acPort=ports.get(binding.ac),
@@ -4578,6 +4657,105 @@ const HASSStudioEnergyConverter=(()=>{
         batteryPort=ports.get(binding.battery),
         batteryGroup=batteryNone?null:
           batteryPort?.medium==='dc'?netFor(node,batteryPort):null;
+      // Reuse the same battery and PV/battery bus checks in both the
+      // independent DC boundary and the full AC conversion constraint.
+      const mapped=dc_terminals.filter(t=>t.node_id===node.id);
+      const overlapsPV=mapped=>batteryGroup&&(mapped.some(t=>{
+        const pvPort=ports.get(t.port_id);
+        return t.network_id===batteryGroup.id||pvPort&&
+          HASSStudioEnergyTopology.busKey(node.id,pvPort)===
+            HASSStudioEnergyTopology.busKey(node.id,batteryPort);
+      })||mapped.some(t=>t.logical&&[...ports.values()].some(p=>
+        p.medium==='dc'&&/^pv[0-9]+$/i.test(p.id)&&p.id!==batteryPort.id&&
+        HASSStudioEnergyTopology.busKey(node.id,p)===
+          HASSStudioEnergyTopology.busKey(node.id,batteryPort))));
+      const readBattery=()=>{
+        if(!batteryGroup)return null;
+        const participants=batteryGroup.devices.filter(d=>d.node_id!==node.id);
+        const onlyStorage=participants.length>0&&participants.every(d=>{
+          if(d.node_type!=='energy_storage'||d.role!=='storage'||d.mode==='off'||
+            !finite(d.injection_kw)||d.source==='invalid'||d.source==='missing')return false;
+          const storage=nodes.find(n=>n.id===d.node_id);
+          const cc=storage?HASSStudioEnergyStorage.normalize(storage):null;
+          return cc&&(cc.coupling==='dc'&&
+            (cc.coupling_port_id||autoStoragePorts?.get(d.node_id))===d.port_id||
+            cc.coupling==='legacy'&&
+            autoStoragePorts?.get(d.node_id)===d.port_id);
+        });
+        if(!onlyStorage)return null;
+        return {kw:round(-participants.reduce((sum,d)=>sum+d.injection_kw,0)),
+          source:[...new Set(participants.map(d=>d.source))].join('+')};
+      };
+      const addBoundary=(transfer,battery)=>{
+        if(!batteryGroup)return;
+        const boundary_kw=battery===0?0:battery;
+        if(!independent)batteryGroup.devices.push({
+          node_id:node.id,node_type:'inverter_converter',
+          port_id:batteryPort.id,role:'converter',mode:'device',
+          source:'calculated',injection_kw:boundary_kw,
+          measurement:'inverter_dc_battery_boundary',
+          boundary_basis:'independent_storage_meter'
+        });
+        transfer.battery_boundary_kw=boundary_kw;
+        transfer.battery_boundary_source='calculated';
+      };
+      // Versioned diagrams: a single, validated point-to-point DC storage
+      // circuit is independently observable even with no AC or PV reading.
+      // Do not bypass shared-bus, competing converter or topology checks.
+      if(inverterPower&&found.battery_status==='connected'&&!batteryNone&&
+        batteryPort?.id===found.battery_port_id&&batteryGroup?.connection_ids.length===1&&
+        groupsByBattery.get(batteryGroup.id)?.length===1&&!overlapsPV(mapped)&&
+        !found.pv_port_ids.some(id=>HASSStudioEnergyTopology.busKey(node.id,ports.get(id))===
+          HASSStudioEnergyTopology.busKey(node.id,batteryPort))&&
+        !invalidEndpoints.get(found.storage_node_id)?.size&&
+        ![...(invalidEndpoints.get(node.id)||[])].some(id=>!ports.has(id)||
+          ports.get(id).medium==='dc')){
+        const observed=readBattery();
+        if(observed){
+          // If the AC port is absent, the old generic participant path may
+          // have emitted a missing AC-on-DC placeholder. Replace only it.
+          const placeholder=batteryGroup.devices.findIndex(d=>d.node_id===node.id&&
+            d.reason==='inverter_ac_reading_on_dc_network'&&d.port_id===batteryPort.id);
+          if(placeholder>=0)batteryGroup.devices.splice(placeholder,1);
+          addBoundary({},observed.kw);
+          independent=observed;
+          const native=inverterPower.get(node.id);
+          if(native)inverterPower.set(node.id,{...native,battery_kw:observed.kw});
+        }
+      }
+      const markPolicyError=(reason,batterySource,acEntry=null)=>{
+        const native=inverterPower?.get(node.id);
+        if(native)inverterPower.set(node.id,{...native,reason});
+        if(acEntry&&acEntry.source!=='measured')acEntry.policy_error=reason;
+        if(batteryGroup&&batterySource!=='measured'){
+          for(const d of batteryGroup.devices)if(d.node_id===node.id&&d.role==='converter')d.policy_error=reason;
+        }
+      };
+      // A disconnected AC terminal cannot supply a known DC deficit, even
+      // when charging is enabled. Unknown PV is not presumed to be zero.
+      // Keep direct observations; reject only the impossible modelled flow.
+      if(inverterPower&&independent?.kw>1e-6&&!acGroup&&!found.ac_ambiguous){
+        const pvKnown=conf.pv_mode==='none'||mapped.length>0&&
+          mapped.every(t=>finite(t.power_kw)&&t.status==='ok')&&
+          !warnings.some(w=>w.node_id===node.id&&w.reason.startsWith('pv_dc_')&&w.reason!=='pv_dc_unconnected_port');
+        const native=inverterPower.get(node.id);
+        const direct=finite(native?.kw)?(c.positive_power?native.kw:-native.kw):null;
+        const pv=conf.pv_mode==='none'?0:round(mapped.reduce((sum,t)=>sum+(t.power_kw??0),0));
+        const requiresAC=direct!==null&&direct< -1e-6||pvKnown&&evaluate({
+          pv_kw:pv,battery_kw:independent.kw,ac_kw:direct,ac_source:native?.source,
+          efficiency_percent:conf.efficiency_percent,battery_efficiency_percent:conf.battery_efficiency_percent,
+          tolerance_kw,allowUnspecifiedEfficiency:true,allowACCharge:false
+        }).reason==='converter_ac_charge_forbidden';
+        if(requiresAC){
+          const reason=chargeAllowed?'converter_ac_charge_no_path':'converter_ac_charge_forbidden';
+          markPolicyError(reason,independent.source);
+          fail(reason);
+          const transfer=transfers[transfers.length-1];
+          transfer.status='invalid';transfer.pv_kw=pvKnown?pv:null;
+          transfer.ac_kw=direct;transfer.ac_source=native?.source||'missing';
+          continue;
+        }
+      }
       if(!conf.ac_port_id&&found.ac_ambiguous){
         fail('converter_ambiguous_ac_ports');continue;
       }
@@ -4602,8 +4780,17 @@ const HASSStudioEnergyConverter=(()=>{
         fail('converter_ac_meter_missing');continue;
       }
       const acEntry=acEntries[0];
+      if(!chargeAllowed&&independent?.kw>1e-6&&acEntry.injection_kw!==null&&acEntry.injection_kw< -1e-6){
+        markPolicyError('converter_ac_charge_forbidden',independent.source,acEntry);
+        const missingPV=conf.pv_mode!=='none'&&(!mapped.length||mapped.some(t=>!finite(t.power_kw)||t.status!=='ok'));
+        if(missingPV){
+          fail('converter_ac_charge_forbidden');
+          const transfer=transfers[transfers.length-1];transfer.status='invalid';
+          transfer.ac_kw=acEntry.injection_kw;transfer.ac_source=acEntry.source;
+          continue;
+        }
+      }
       // Direct HA/TEST AC readings remain authoritative in every mode.
-      const mapped=dc_terminals.filter(t=>t.node_id===node.id);
       if(conf.pv_mode!=='none'&&!mapped.length){
         fail('converter_pv_mapping_missing');continue;
       }
@@ -4619,15 +4806,7 @@ const HASSStudioEnergyConverter=(()=>{
       }
       // Distinct physical functions need distinct logical DC buses, even when
       // the PV terminal has no drawn external wire and network_id is null.
-      if(batteryGroup&&(mapped.some(t=>{
-        const pvPort=ports.get(t.port_id);
-        return t.network_id===batteryGroup.id||pvPort&&
-          HASSStudioEnergyTopology.busKey(node.id,pvPort)===
-            HASSStudioEnergyTopology.busKey(node.id,batteryPort);
-      })||mapped.some(t=>t.logical&&[...ports.values()].some(p=>
-        p.medium==='dc'&&/^pv[0-9]+$/i.test(p.id)&&p.id!==batteryPort.id&&
-        HASSStudioEnergyTopology.busKey(node.id,p)===
-          HASSStudioEnergyTopology.busKey(node.id,batteryPort))))){
+      if(overlapsPV(mapped)){
         fail('converter_pv_battery_bus_overlap');continue;
       }
       const pv=conf.pv_mode==='none'?0:
@@ -4637,35 +4816,32 @@ const HASSStudioEnergyConverter=(()=>{
       // participant or unknown branch needs a richer converter network model.
       let battery=0,batterySource='explicit_absence';
       if(!batteryNone){
-        const participants=batteryGroup.devices.filter(d=>d.node_id!==node.id);
-        const onlyStorage=participants.length>0&&participants.every(d=>{
-          if(d.node_type!=='energy_storage'||d.role!=='storage'||d.mode==='off'||
-            d.injection_kw===null||d.source==='invalid')return false;
-          const storage=nodes.find(n=>n.id===d.node_id);
-          const cc=storage?HASSStudioEnergyStorage.normalize(storage):null;
-          return cc&&(cc.coupling==='dc'&&
-            (cc.coupling_port_id||autoStoragePorts?.get(d.node_id))===d.port_id||
-            cc.coupling==='legacy'&&
-            autoStoragePorts?.get(d.node_id)===d.port_id);
-        });
-        if(!onlyStorage){
-          fail('converter_battery_reading_ambiguous');continue;
-        }
-        battery=round(-participants.reduce((s,d)=>s+d.injection_kw,0));
-        batterySource=[...new Set(participants.map(d=>d.source))].join('+');
+        const observed=readBattery();
+        if(!observed){fail('converter_battery_reading_ambiguous');continue;}
+        battery=observed.kw;batterySource=observed.source;
       }
       const chosen=acEntry.injection_kw;
+      const native=inverterPower?.get(node.id);
+      const allowEstimate=!!native&&native.kw===null&&estimateEligible?.has(node.id)&&
+        acEntry.mode==='device'&&acEntry.source==='missing';
+      // Do not infer AC from an incomplete/ambiguous mapped PV subset.
+      if(allowEstimate&&conf.pv_mode!=='none'&&warnings.some(w=>
+        w.node_id===node.id&&w.reason.startsWith('pv_dc_')&&w.reason!=='pv_dc_unconnected_port')){
+        fail('converter_pv_mapping_missing');continue;
+      }
       const evaluation=evaluate({pv_kw:pv,battery_kw:battery,ac_kw:chosen,
         ac_source:acEntry.source,ac_mode:conf.ac_mode,
         efficiency_percent:conf.efficiency_percent,
         battery_efficiency_percent:conf.battery_efficiency_percent,tolerance_kw,
-        rated_kw:c.rated_kw});
+        rated_kw:c.rated_kw,allowUnspecifiedEfficiency:allowEstimate===true,allowACCharge:chargeAllowed});
       const transfer={...base,...evaluation,ac_port_id:acPort.id,
         battery_port_id:batteryNone?'none':batteryPort.id,
         ac_network_id:acGroup.id,battery_network_id:batteryGroup?.id||null,
         pv_source:conf.pv_mode==='none'?'explicit_absence':
           [...new Set(mapped.map(t=>t.source))].join('+'),
         battery_source:batterySource};
+      if(independent)addBoundary(transfer,independent.kw);
+      if(evaluation.reason==='converter_ac_charge_forbidden')markPolicyError(evaluation.reason,batterySource,acEntry);
       transfers.push(transfer);
       // Internal converter losses and the battery DC terminal are separate
       // constraints. A uniquely observed, storage-only DC bus has a known
@@ -4680,26 +4856,21 @@ const HASSStudioEnergyConverter=(()=>{
       // Inverter AC is authoritative. Never infer/overwrite AC from the
       // storage boundary while internal conversion remains unresolved.
       if(chosen===null&&evaluation.status!=='unresolved'){
+        if(allowEstimate&&evaluation.status==='estimated')
+          inverterPower.set(node.id,{...inverterPower.get(node.id),kw:c.positive_power?evaluation.ac_kw:-evaluation.ac_kw,
+            source:evaluation.ac_source,losses_omitted:evaluation.losses_omitted===true});
         acEntry.injection_kw=evaluation.ac_injection_kw;
         acEntry.source=evaluation.ac_source;
         acEntry.mode='device';
+        if(allowEstimate)acEntry.losses_omitted=evaluation.losses_omitted===true;
       }
-      if(batteryGroup){
-        const boundary_kw=battery===0?0:battery;
-        batteryGroup.devices.push({
-          node_id:node.id,node_type:'inverter_converter',
-          port_id:batteryPort.id,role:'converter',mode:'device',
-          source:'calculated',injection_kw:boundary_kw,
-          measurement:'inverter_dc_battery_boundary',
-          boundary_basis:'independent_storage_meter'
-        });
-        transfer.battery_boundary_kw=boundary_kw;
-        transfer.battery_boundary_source='calculated';
-      }
+      addBoundary(transfer,battery);
+      if(inverterPower&&batteryGroup&&inverterPower.has(node.id))
+        inverterPower.set(node.id,{...inverterPower.get(node.id),battery_kw:battery});
     }
     return transfers;
   };
-  return Object.freeze({evaluate,integrate});
+  return Object.freeze({evaluate,integrate,gridPower});
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=HASSStudioEnergyConverter;
 
@@ -4742,13 +4913,13 @@ const HASSStudioEnergyBalance=(()=>{
     n.energy_fallback_enabled==null&&legacy==='manual';
   const preferred=(live,manual,enabled)=>live!==null?{kw:live,source:'measured'}:
     enabled&&manual!==null?{kw:manual,source:'simulated'}:{kw:null,source:'missing'};
-  const deviceReading=(n,h,p)=>{
+  const deviceReading=(n,h,p,acObservation=null)=>{
     const read=(id,test,legacy='live',signed=false)=>
       HASSStudioHA.powerInput(n,h,id,test,legacy,signed);
     let v;
     if(n.type==='inverter'){
       const c=HASSStudioInverter.normalize(n);
-      v=HASSStudioInverterReadings.power(n,h,c);
+      v=acObservation||HASSStudioInverterReadings.power(n,h,c);
       return {kw:v.kw===null?null:(c.positive_power?v.kw:-v.kw),source:v.source};
     }
     if(n.type==='building'){
@@ -4808,7 +4979,7 @@ const HASSStudioEnergyBalance=(()=>{
   // except for loads where positive means consumption.
   const injection=(kw,role)=>role==='load'?-kw:kw;
   const validDirection=(kw,role)=>role==='source'?kw>=-EPS:role==='load'?kw<=EPS:true;
-  const measure=(n,role,p,h,scenario='hybrid')=>{
+  const measure=(n,role,p,h,scenario='hybrid',acObservation=null)=>{
     if(p.mode==='off')return {mode:p.mode,source:'excluded',injection_kw:null};
     if(p.mode==='calculate')
       return {mode:'calculate',source:'pending',injection_kw:null};
@@ -4822,7 +4993,7 @@ const HASSStudioEnergyBalance=(()=>{
       const raw=haPower(h,p.entity,n.energy_power_unit||'auto');
       if(raw!==null){kw=injection(raw,role);source='measured';}
     }else{
-      const r=deviceReading(n,h,p);
+      const r=deviceReading(n,h,p,acObservation);
       kw=r.kw;source=kw===null?'missing':r.source;
       if(n.type==='power_grid'&&n.energy_grid_auto===true&&p.mode==='device')
         return {mode:'calculate',source:'pending',injection_kw:null};
@@ -4861,6 +5032,8 @@ const HASSStudioEnergyBalance=(()=>{
     const active=entries.filter(e=>e.mode!=='off');
     if(!active.length)return {state:'no_devices',residual_kw:null,totals:null,reasons:['no_devices']};
 
+    const policyError=active.find(e=>['converter_ac_charge_forbidden','converter_ac_charge_no_path'].includes(e.policy_error));
+    if(policyError)return {state:'invalid',residual_kw:null,totals:null,reasons:[policyError.policy_error]};
     if(active.some(e=>e.source==='invalid'))
       return {state:'invalid',residual_kw:null,totals:null,reasons:['invalid_direction_or_power']};
     const missing=active.filter(e=>e.injection_kw===null);
@@ -4969,9 +5142,20 @@ const HASSStudioEnergyBalance=(()=>{
     for(const e of group.devices)if(e.node_type==='building')compute(e.node_id);
   };
 
-  const resolve=(layout,hass)=>{
+  const resolve=(layout,hass,estimateAC=false)=>{
     const src=layout?.studio_layout||layout||{},config=normalize(src.energy_balance);
-    if(!config.enabled)return {enabled:false,config,networks:[],warnings:[],topology:null};
+    const allNodes=(Array.isArray(src.nodes)?src.nodes:[]);
+    const inverterPower=estimateAC?new Map():null,estimateEligible=estimateAC?new Set():null;
+    if(inverterPower)for(const n of allNodes)if(n.type==='inverter'){
+      const c=HASSStudioInverter.normalize(n),direct=HASSStudioInverterReadings.power(n,hass,c);
+      inverterPower.set(n.id,HASSStudioEnergyConverter.gridPower(n,hass,c,direct));
+    }
+    const disabled=()=>({enabled:false,config,networks:[],warnings:[],topology:null,
+      ...(inverterPower?{inverterPower}:{})});
+    // A disabled accounting panel does not disable native AC telemetry.
+    // A hybrid's independent DC operating state also needs topology.
+    if(!config.enabled&&(!inverterPower||!allNodes.some(n=>n.type==='inverter'&&
+      HASSStudioInverter.normalize(n).hybrid?.converter?.enabled===true)))return disabled();
     // The same validated, medium-partitioned index is authoritative for
     // both AC and DC. Later device discovery uses its read-only endpoint links.
     const topologyIndex=HASSStudioEnergyTopology.index(src);
@@ -4979,7 +5163,6 @@ const HASSStudioEnergyBalance=(()=>{
       {grouped,keyGroup}=topologyIndex;
     const warnings=topology.errors.map(e=>({reason:e.reason,connection_id:e.connection,side:e.side||null}));
     const overrides=new Map(config.participants.map(p=>[p.node_id,p]));
-    const allNodes=(Array.isArray(src.nodes)?src.nodes:[]);
     const nodesById=new Map(allNodes.map(n=>[n.id,n]));
     // Reuse the graph's validated storage/inverter attachment model.
     // Preserve explicit legacy selections and every existing AC layout.
@@ -5101,11 +5284,16 @@ const HASSStudioEnergyBalance=(()=>{
           reason:'inverter_ac_reading_on_dc_network'});
         continue;
       }
-      const reading=measure(n,role,p,hass,config.scenario);
+      if(estimateEligible&&n.type==='inverter'&&p.mode==='device'&&!p.reverse_sign)
+        estimateEligible.add(n.id);
+      const reading=measure(n,role,p,hass,config.scenario,
+        p.mode==='device'&&!p.reverse_sign?inverterPower?.get(n.id):null);
       const measurement=n.type==='building'?HASSStudioBuilding.normalize(n).measurement:null;
       group.devices.push({node_id:n.id,node_type:n.type,port_id:port.id,role,measurement,
         mode:reading.mode,source:reading.source,injection_kw:reading.injection_kw,
-        ...(reading.reason?{reason:reading.reason}:{})});
+        ...(reading.reason?{reason:reading.reason}:{}),
+        ...(reading.source==='estimated'&&inverterPower?.get(n.id)?.source==='estimated'&&p.mode==='device'&&!p.reverse_sign?
+          {losses_omitted:inverterPower.get(n.id).losses_omitted===true}:{})});
     }
     // Converter constraints are deliberately distinct from topology edges.
     // No change for legacy inverters or installations without an enabled
@@ -5114,7 +5302,8 @@ const HASSStudioEnergyBalance=(()=>{
     const converters=typeof HASSStudioEnergyConverter==='undefined'?[]:
       HASSStudioEnergyConverter.integrate({nodes:allNodes,keyGroup,topology,
         dc_terminals,warnings,tolerance_kw:config.tolerance_kw,
-        topologyIndex,autoStoragePorts});
+        topologyIndex,autoStoragePorts,inverterPower,estimateEligible,connections:src.connections||[]});
+    if(!config.enabled)return disabled();
     const networks=[...grouped.values()].map(g=>{
       const entries=g.devices;
       adjustBuildings(g,src,topology,nodesById,warnings,config.tolerance_kw);
@@ -5182,7 +5371,7 @@ const HASSStudioEnergyBalance=(()=>{
         unaccounted_kw,export_cap_kw};
     });
     return {enabled:true,config,networks,warnings,topology,
-      dc_terminals,storage_terminals,converters};
+      dc_terminals,storage_terminals,converters,...(inverterPower?{inverterPower}:{})};
   };
   return Object.freeze({MAX_ASSIGNMENTS,defaults,normalize,participant,haPower,injection,deviceReading,measure,totals,solve,resolve});
 })();
@@ -5195,10 +5384,10 @@ const HASSStudioEnergyFlow=(({ha,topology,balanceEngine})=>{
  const unavailable=(reason,network=null)=>({
    available:false,kw:null,direction:'none',source:'unavailable',sources:[],reason,network
  });
- const resolve=(layout,hass)=>{
+ const resolve=(layout,hass,estimateAC=false)=>{
    // IDs are imported strings. A null-prototype dictionary prevents keys
    // such as "__proto__" and "constructor" from aliasing object internals.
-   const balance=balanceEngine.resolve(layout,hass),byConnection=Object.create(null);
+   const balance=balanceEngine.resolve(layout,hass,estimateAC),byConnection=Object.create(null);
    if(!balance.enabled||!balance.topology)return {balance,byConnection};
    for(const network of balance.networks){
      const edges=balance.topology.edges.filter(e=>network.connection_ids.includes(e.id));
@@ -5230,6 +5419,10 @@ const HASSStudioEnergyFlow=(({ha,topology,balanceEngine})=>{
        // The unresolved residual cannot be assigned to a shared trunk.
        if(network.state==='unaccounted'&&participants.length>1){
          byConnection[edge.id]=unavailable('unaccounted_branch',network.id);continue;
+       }
+       // An empty side of an unresolved DC circuit is not measured zero.
+       if(estimateAC&&network.medium==='dc'&&!participants.length&&network.state!=='balanced'){
+         byConnection[edge.id]=unavailable('unknown_branch',network.id);continue;
        }
        if(participants.some(d=>d.injection_kw===null)){
          byConnection[edge.id]=unavailable('unknown_branch',network.id);continue;
@@ -5309,8 +5502,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
       for(const id of n.connection_ids)networkOf.set(id,i);
       const converter=converterByBattery.get(n.id);
       return {id:n.id,index:i+1,medium:n.medium,state:n.state,
-        diagnostic_reason:converter?.status==='invalid'?converter.reason:
-          converter?.status==='missing'?converter.reason:
+        diagnostic_reason:converter?.status==='invalid'&&converter.battery_boundary_kw==null?converter.reason:
+          converter?.status==='missing'&&converter.battery_boundary_kw==null?converter.reason:
           needsConverter(n)?'dc_converter_missing':null,
         reasons:[...n.reasons],residual_kw:n.residual_kw,totals:n.totals,
         converter_transfer_kw:n.converter_transfer_kw??null,
@@ -5367,6 +5560,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
       converter_title:'Przekształtniki AC/DC — bilans i straty',
       converter_transfer:'Transfer do magistrali magazynu DC',
       converter_note:'Transfer wewnętrzny nie jest fizycznym przewodem. HA/TEST to pomiary lub symulacje; wyliczona moc ze sprawności jest oszacowaniem.',
+      conversion_losses_omitted:'Nie uwzględniono wszystkich strat konwersji',
+      conversion_estimated:'Ustawiona sprawność konwersji',
       converter_status_valid:'Zgodne pomiary',converter_status_estimated:'Wartość oszacowana',
       converter_status_unresolved:'Straty nieustalone',converter_status_missing:'Brak wymaganych danych',converter_status_invalid:'Sprzeczne dane',
       converter_ac_port_missing:'Brak poprawnego połączenia portu AC przekształtnika',
@@ -5381,6 +5576,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
       converter_missing_dc_observation:'Brak wymaganych obserwacji PV lub magazynu',
       converter_efficiency_or_ac_missing:'Brakuje odczytu AC lub jawnie podanej sprawności',
       converter_invalid_ac_power:'Nieprawidłowa moc AC przekształtnika',
+      converter_ac_charge_no_path:'Ładowanie wymaga połączenia AC — brak podłączonego źródła AC',
+      converter_ac_charge_forbidden:'Ładowanie z AC niedozwolone — niewystarczająca moc PV lub pobór AC',
       converter_ac_over_rating:'Moc AC przekracza moc znamionową falownika',
       converter_negative_losses:'Sprzeczne pomiary — energia wyjściowa przewyższa wejściową',
       converter_unresolved_losses:'Moc AC zachowana, straty i sprawność nieustalone',
@@ -5449,6 +5646,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
       converter_title:'AC/DC converters — energy and losses',
       converter_transfer:'Converter transfer to DC battery bus',
       converter_note:'Internal conversion is not a physical wire. HA/TEST readings are measured/simulated; calculated power from assumed efficiency is estimated.',
+      conversion_losses_omitted:'Not all conversion losses are included',
+      conversion_estimated:'Configured conversion efficiency',
       converter_status_valid:'Measurements consistent',converter_status_estimated:'Estimated',
       converter_status_unresolved:'Losses unresolved',converter_status_missing:'Required observations missing',converter_status_invalid:'Conflicting measurements',
       converter_ac_port_missing:'Converter AC port disconnected or invalid',
@@ -5463,6 +5662,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
       converter_missing_dc_observation:'PV or battery observation missing',
       converter_efficiency_or_ac_missing:'Missing AC reading or configured efficiency',
       converter_invalid_ac_power:'Invalid converter AC power',
+      converter_ac_charge_no_path:'Charging requires an AC connection — no connected AC source',
+      converter_ac_charge_forbidden:'AC charging forbidden — insufficient PV power or AC import',
       converter_ac_over_rating:'AC converter power exceeds inverter rating',
       converter_negative_losses:'Conflicting readings: output exceeds input',
       converter_unresolved_losses:'AC retained, losses and efficiency unresolved',
@@ -5567,7 +5768,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
       const rows=o.show_devices?'<h5>'+escape(label('role'))+'</h5>'+
         table(n.devices.map(d=>[
           d.name+' ['+d.node_type+']',
-          fmt(d.injection_kw)+' · '+label(d.source==='invalid'?'invalid_source':d.source)
+          (d.source==='estimated'&&typeof d.losses_omitted==='boolean'?'≈ ':'')+fmt(d.injection_kw)+' · '+label(d.source==='invalid'?'invalid_source':d.source)+
+          (d.source==='estimated'&&typeof d.losses_omitted==='boolean'?' · '+label(d.losses_omitted?'conversion_losses_omitted':'conversion_estimated'):'')
         ])):'';
       const cables=o.show_cables?'<h5>'+escape(label('cables'))+'</h5>'+
         table(n.cables.map(c=>[c.name,
@@ -5627,7 +5829,8 @@ const HASSStudioEnergyDiagnostics=(()=>{
           label('converter_status_'+c.status)+(c.reason?' · '+label(c.reason):'')],
         [c.device_name+' · PV (DC)',fmt(c.pv_kw)],
         [c.device_name+' · Magazyn (DC)',fmt(c.battery_kw)],
-        [c.device_name+' · AC',fmt(c.ac_kw)+' · '+label(c.ac_source)],
+        [c.device_name+' · AC',(c.ac_source==='estimated'&&typeof c.losses_omitted==='boolean'?'≈ ':'')+fmt(c.ac_kw)+' · '+label(c.ac_source)+
+          (c.losses_omitted===true?' · '+label('conversion_losses_omitted'):'')],
         [c.device_name+' · Straty',fmt(c.loss_kw)],
         ...(Number.isFinite(c.efficiency_observed)?[[c.device_name+' · Sprawność wynikowa',
           c.efficiency_observed.toFixed(2)+'%']]:[])
@@ -6514,6 +6717,9 @@ const HASSStudioReadoutResolver=(()=>{
         const defs=HASSStudioDeviceParameters.inverter;
         if(Object.hasOwn(defs.core,key)){
           const d=nativeData(node).readings,def=defs.core[key],k=key==='ac_power'?'power':key;
+          const ac=key==='ac_power'?balance?.inverterPower?.get(node.id):null;
+          if(ac)return observation(ac.kw,def.unit,ac.source,named(invNames[key]),def.kind,
+            ac.reason||(ac.source==='estimated'?(ac.losses_omitted?'conversion_losses_omitted':'conversion_estimated'):null));
           // 'auto' is a TEST setting, not a reported operating status.
           // Leave inferred SVG state unchanged; do not present this as telemetry.
           if(key==='status'&&d.status==='auto')return missing(named(invNames[key]),def.unit,def.kind,'automatic_status');
@@ -6777,7 +6983,8 @@ const HASSStudioReadoutRenderer=(()=>{
         number.toExponential(3).replace('.',pl?',':'.'):
         formatter(explicit?decimals:null).format(number).replace('.',pl?',':'.');
       const unit=clean(reading.displayUnit,32);
-      return text+(unit?' '+unit:'');
+      const estimated=reading.source==='estimated'&&['conversion_losses_omitted','conversion_estimated'].includes(reading.reason);
+      return (estimated?'≈ ':'')+text+(unit?' '+unit:'');
     }
     if(reading.kind==='boolean')return reading.value===true?(pl?'Tak':'Yes'):(pl?'Nie':'No');
     if(reading.kind==='enum'&&Object.hasOwn(labels,reading.value))return labels[reading.value][pl?0:1];
@@ -7399,7 +7606,7 @@ const HASSStudioCanvas = (() => {
   // HA updates, edits, card instances or pointer events.
   const createRenderContext=(config,hass)=>{
     const layout=normalized(config);
-    const energyFlow=HASSStudioEnergyFlow.resolve(layout,hass),context={layout,energyFlow};
+    const energyFlow=HASSStudioEnergyFlow.resolve(layout,hass,config?.editor_version===1&&config?.layout_mode==='custom'),context={layout,energyFlow};
     if(layout.nodes.some(n=>n.readouts?.length))
       context.readouts=HASSStudioReadoutResolver.create(context,hass,pickLang(config,hass));
     return Object.freeze(context);
@@ -7483,7 +7690,7 @@ const HASSStudioCanvas = (() => {
         heatpump_modern:['displayBlock',986,371],gas_modern:['displayFrame',574,1097],
         electric_modern:['controlPanelGroup',560,946],fireplace_modern:['displayGroup',634,332]
       };
-      const visual=(building?HASSStudioBuilding.render(node,hass):distributionBoard?HASSStudioDistributionBoard.render(node,hass):evCharger?HASSStudioEVCharger.render(node,hass,universal):inverter?HASSStudioInverterRenderer.render(node,hass,universal):energyStorage?HASSStudioEnergyStorageRenderer.render(node,hass):radiator?HASSStudioRadiator.render(node,hass):manifold?HASSStudioManifold.render(node,hass):powerGrid?HASSStudioPowerGrid.render(node,hass):node.type==='tank'&&node.variant==='modular'?HASSStudioTank.render(node,hass):node.type==='boiler'&&node.variant==='solid_fuel'?HASSStudioSolidFuel.render(node,hass):modernPellet?HASSStudioPellet.render(node,hass):modernHP?HASSStudioHeatPump.render(node,hass):modernGas?HASSStudioGasBoiler.render(node,hass):modernElectric?HASSStudioElectricBoiler.render(node,hass):modernFireplace?HASSStudioFireplace.render(node,hass):node.visual==='warmwasser'?HASSStudioGraphics.render(node,hass,graphicsState):variantShape(node));
+      const visual=(building?HASSStudioBuilding.render(node,hass):distributionBoard?HASSStudioDistributionBoard.render(node,hass):evCharger?HASSStudioEVCharger.render(node,hass,universal):inverter?HASSStudioInverterRenderer.render(node,hass,universal,energyFlow.balance.inverterPower?.get(node.id),language):energyStorage?HASSStudioEnergyStorageRenderer.render(node,hass):radiator?HASSStudioRadiator.render(node,hass):manifold?HASSStudioManifold.render(node,hass):powerGrid?HASSStudioPowerGrid.render(node,hass):node.type==='tank'&&node.variant==='modular'?HASSStudioTank.render(node,hass):node.type==='boiler'&&node.variant==='solid_fuel'?HASSStudioSolidFuel.render(node,hass):modernPellet?HASSStudioPellet.render(node,hass):modernHP?HASSStudioHeatPump.render(node,hass):modernGas?HASSStudioGasBoiler.render(node,hass):modernElectric?HASSStudioElectricBoiler.render(node,hass):modernFireplace?HASSStudioFireplace.render(node,hass):node.visual==='warmwasser'?HASSStudioGraphics.render(node,hass,graphicsState):variantShape(node));
       const panel=panels[node.variant];
       const displayMarkup=(panel?HASSStudioReadoutScale.namedGroup(visual,panel[0],panel[1],panel[2],node.readout_scale):visual)+
         (['pump','valve'].includes(node.type)?equipmentOverlay(node,hass):'');
@@ -7671,7 +7878,13 @@ const HASSStudioReadoutInspector=(()=>{
     let markup='<div class="ss-inspector-heading">'+esc(title)+'</div>'+note(t('Odczyt urządzenia: ','Readout of: ')+(owner.label||owner.id))+
       '<button type="button" data-readout-action="owner">'+esc(t('Wróć do urządzenia','Back to device'))+'</button>';
     if(reading)markup+=note(t('Podgląd: ','Preview: ')+HASSStudioReadoutRenderer.formatValue(reading,lang)+' · '+sourceLabel(reading.source,pl));
-    if(reading&&!reading.known&&reading.reason)markup+=note(t('Brak wartości — sprawdź źródło i tryb urządzenia.','No value — check the source and device mode.'));
+    if(reading?.known&&reading.source==='estimated'&&reading.reason==='conversion_losses_omitted')
+      markup+=note(t('Moc szacowana — nie uwzględnia wszystkich strat konwersji.','Estimated power — not all conversion losses are included.'));
+    else if(reading?.known&&reading.source==='estimated'&&reading.reason==='conversion_estimated')
+      markup+=note(t('Moc szacowana — uwzględnia ustawioną sprawność konwersji.','Estimated power — uses configured conversion efficiency.'));
+    if(reading?.reason==='converter_ac_charge_no_path')markup+=note(t('Ładowanie wymaga połączenia AC — brak podłączonego źródła AC.','Charging requires an AC connection — no connected AC source.'));
+    if(reading?.reason==='converter_ac_charge_forbidden')markup+=note(t('Ładowanie z AC niedozwolone — niewystarczająca moc PV lub pobór AC.','AC charging forbidden — insufficient PV power or AC import.'));
+    if(reading&&!reading.known&&reading.reason&&!['converter_ac_charge_forbidden','converter_ac_charge_no_path'].includes(reading.reason))markup+=note(t('Brak wartości — sprawdź źródło i tryb urządzenia.','No value — check the source and device mode.'));
     markup+=section('basic',t('Podstawowe','Basics'),basic,true);
     markup+=section('position',t('Położenie','Position'),select('position.mode',t('Tryb','Mode'),e.position.mode,[
       ['relative',t('Zależny od urządzenia','Relative to device')],['absolute',t('Niezależny na schemacie','Fixed on diagram')]])+
@@ -7856,6 +8069,8 @@ const HASSStudioEditorInspector = (() => {
       if(selection.type==='node'&&obj.type==='inverter'){
         const c=HASSStudioInverter.normalize(obj);
         const universal=editor._config?.editor_version===1&&editor._config?.layout_mode==='custom'&&obj.legacy_panel_migrated===true;
+        const versioned=editor._config?.editor_version===1&&editor._config?.layout_mode==='custom';
+        const ac=versioned?(context?.energyFlow||HASSStudioEnergyFlow.resolve(model,editor._hass,true)).balance.inverterPower?.get(obj.id):null;
         const inverterFields=HASSStudioDeviceParameters.inverter;
         const mode=obj.energy_mode||
           (obj.energy_fallback_enabled===true?'auto':c.mode==='manual'?'test':'ha');
@@ -7887,7 +8102,7 @@ const HASSStudioEditorInspector = (() => {
           field('Rodzaj grafiki','variant',obj.variant,'text',variantOptions(obj))+
           field('Styl grafiki','visual',obj.visual,'text',styleOptions)+
           '<div class="ss-preview"><svg viewBox="'+(universal?HASSStudioInverterRenderer.bodyGeometry(obj,true).x:0)+' 0 150 180" width="120" height="120">'+
-          HASSStudioInverterRenderer.render(obj,editor._hass,universal)+'</svg></div>'+
+          HASSStudioInverterRenderer.render(obj,editor._hass,universal,ac,lang)+'</svg></div>'+
           field('Skala urządzenia','scale',obj.scale,'range',null,'min="0.5" max="2.4" step="0.1"')+
           '<div class="ss-row">'+field('X','x',obj.x,'number')+field('Y','y',obj.y,'number')+'</div>'+
           field('Skala ekranu falownika (%)','inv_display_scale',Math.round(c.display_scale*100),
@@ -7897,6 +8112,10 @@ const HASSStudioEditorInspector = (() => {
             'min="0.1" max="500" step="0.1"')+
           field('Eksport do sieci — model','inv_export_allowed',c.export_allowed?'true':'false','text',
              [['true','Dozwolony'],['false','Zablokowany']]);
+        if(selectedHybrid&&editor._config?.editor_version===1&&editor._config?.layout_mode==='custom')
+          basics+='<label><input type="checkbox" data-field="inv_ac_charge_allowed"'+
+            (c.ac_charge_allowed===true?' checked':'')+'/> '+esc(lang==='en'?'Allow battery charging from AC — model':'Zezwalaj na ładowanie magazynu z AC — model')+'</label>'+
+            '<p class="ss-note">'+esc(lang==='en'?'Applies to the energy model only, not inverter control.':'Dotyczy wyłącznie modelu energetycznego, nie sterowania falownikiem.')+'</p>';
         if(!universal)basics+=field('Pokaż panel parametrów','inv_show_extra',c.show_extra?'true':'false','text',
             [['true','Tak'],['false','Nie']]);
         if(!universal&&c.show_extra)basics+=field('Nagłówek panelu','inv_panel_title',c.panel_title)+
@@ -7919,6 +8138,20 @@ const HASSStudioEditorInspector = (() => {
             'inv_manual_status',c.manual_enabled?.status?c.manual.status:'')+
           metric(inverterFields.core.alarm,'inv_entity_alarm',c.entities.alarm,
             'inv_manual_alarm',c.manual_enabled?.alarm?(c.manual.alarm?'true':'false'):'');
+        if(editor._config?.editor_version===1&&editor._config?.layout_mode==='custom'){
+          const tr=(pl,en)=>lang==='en'?en:pl;
+          const actual=ac||{kw:pvResolved.power,source:pvResolved.sources.power};
+          const summary=actual.kw===null?'—':(actual.source==='estimated'?'≈ ':'')+actual.kw.toFixed(3)+' kW';
+          readings+='<p class="ss-note" data-inverter-ac-source="'+esc(actual.source)+'">'+
+            esc(tr('Wynik AC: ','AC result: ')+summary+' · '+HASSStudioInverter.acDescription(actual,lang))+'</p>';
+          const efficiencyField=(key,label)=>field(label,'inv_conversion_'+key,
+            c.conversion[key]??'','number',null,'min="0.000001" max="100" step="any" placeholder="—"');
+          readings+=sect('inverter-efficiency',tr('Sprawność konwersji (opcjonalna)','Conversion efficiency (optional)'),
+            'mdi:percent',efficiencyField('dc_ac_efficiency_percent',tr('Sprawność DC/AC (%)','DC/AC efficiency (%)'))+
+            (selectedHybrid?efficiencyField('dc_dc_efficiency_percent',tr('Sprawność DC/DC magazynu (%)','Battery DC/DC efficiency (%)')):'')+
+            '<p class="ss-note">'+esc(tr('Puste pole = brak założenia o sprawności. Wartość szacowana pomija nieustalone straty. Ustawienia dotyczą wyłącznie obliczeń zastępczych, nie zmieniają pomiarów HA ani TEST.',
+              'Empty field = no efficiency assumption. Estimates omit unknown losses. These settings apply only to fallback estimates, not HA or TEST readings.'))+'</p>',false);
+        }
         readings+='<h4>Wejścia fotowoltaiczne / MPPT</h4>';
         if(selectedHybrid){
           const index=HASSStudioEnergyTopology.index(model),
@@ -8984,12 +9217,15 @@ const HASSStudioReadoutMigration=(()=>{
 const HASSStudioEditorMigration=(()=>{
   const {CARD_TYPE:LEGACY_TYPE,EDITOR_VERSION,SCHEMA_VERSION}=HASSStudioConfigPolicy;
   const NEW_TYPE=LEGACY_TYPE;
+  const TEST_TYPE='custom:ha-systems-studio-test';
+  const legacyTest=config=>config?.type===TEST_TYPE&&HASSStudioConfigPolicy.isCustom(config)&&
+    HASSStudioConfigPolicy.versionOf(config)==='legacy';
   const fail=reason=>Object.freeze({ok:false,reason});
   const own=(obj,key)=>Object.prototype.hasOwnProperty.call(obj,key);
   const preflight=config=>{
     if(!config||typeof config!=='object'||Array.isArray(config))
       return fail('Nieprawidłowa konfiguracja karty.');
-    if(config.type&&config.type!==LEGACY_TYPE)
+    if(config.type&&config.type!==LEGACY_TYPE&&config.type!==TEST_TYPE)
       return fail('To nie jest karta starego projektanta Systems Studio.');
     if(HASSStudioConfigPolicy.versionOf(config)!=='legacy')
       return fail('Konfiguracja ma już wersję edytora. Migracja nie jest potrzebna.');
@@ -9045,15 +9281,18 @@ const HASSStudioEditorMigration=(()=>{
     if(!status.ok)throw new Error(status.reason);
     // Preserve all existing properties and the original studio_layout object.
     // Do not persist a normalized graph during the editor switch.
-    return {...config,type:NEW_TYPE,editor_version:EDITOR_VERSION,
+    return {...config,type:config.type===TEST_TYPE?TEST_TYPE:NEW_TYPE,editor_version:EDITOR_VERSION,
       studio_schema_version:SCHEMA_VERSION,layout_mode:'custom',
       ...(status.empty?{studio_layout:{
         ...HASSStudioProjectDefaults.emptyLayout(),...(config.studio_layout||{})
       }}:{})};
   };
-  const pending=config=>HASSStudioConfigPolicy.usesVersionedViewer(config)&&
+  // Historical test alias already opens the standalone designer without a
+  // version marker. Require the same explicit migration before editing.
+  const pending=config=>legacyTest(config)||(
+    HASSStudioConfigPolicy.usesVersionedViewer(config)&&
     Array.isArray(config.studio_layout?.nodes)&&config.studio_layout.nodes.some(n=>
-      n&&['inverter','ev_charger'].includes(n.type)&&n.legacy_panel_migrated!==true);
+      n&&['inverter','ev_charger'].includes(n.type)&&n.legacy_panel_migrated!==true));
   // Editor-created normalized nodes can contain undefined optional properties.
   // Omit only those JS object properties which have no YAML/JSON representation.
   // Reject accessors, cycles, non-JSON values and sparse/undefined array entries.
@@ -9991,6 +10230,15 @@ const HASSStudioDesignerController=(()=>{
           c.ac_input_unit=['auto','W','kW','MW'].includes(val)?val:'auto';
         }else if(k==='kind'){
           HASSStudioInverter.selectKind(obj,val,HASSStudioEnergyTopology.index(model));
+        }else if(k.startsWith('conversion_')){
+          if(!HASSStudioReadoutInteraction.enabled(this._config))return;
+          if(!HASSStudioInverter.setConversionEfficiency(obj,k.slice(11),val)){
+            el.setCustomValidity?.(pickLang(this._config,this._hass)==='pl'?
+              'Podaj liczbę większą od 0 i nie większą niż 100 lub pozostaw puste pole.':
+              'Enter a number greater than 0 and at most 100, or leave empty.');
+            el.reportValidity?.();return;
+          }
+          el.setCustomValidity?.('');
         }else if(k.startsWith('pv_')){
           const match=/^pv_(\d+)_(name|visible|required|entity_(?:voltage|current|power)|manual_(?:voltage|current|power))$/.exec(k);
           if(match&&Number(match[1])<12){
@@ -10027,6 +10275,10 @@ const HASSStudioDesignerController=(()=>{
         else if(k==='display_scale'||k==='extra_scale')c[k]=clamp(val,40,150,100)/100;
         else if(k==='extra_position')c.extra_position=val==='left'?'left':'right';
         else if(k==='rated_kw')c.rated_kw=clamp(val,.1,500,10);
+        else if(k==='ac_charge_allowed'){
+          if(!HASSStudioReadoutInteraction.enabled(this._config)||HASSStudioInverter.kind(obj)!=='hybrid')return;
+          c.ac_charge_allowed=el.checked===true;
+        }
         else if(['show_extra','export_allowed'].includes(k))c[k]=val==='true';
       }else if(obj.type==='energy_storage'&&key.startsWith('storage_')){
         const c=obj.energy_storage=obj.energy_storage||HASSStudioEnergyStorage.defaults();
