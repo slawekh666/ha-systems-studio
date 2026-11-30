@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.101-dev';
+const VERSION = '0.4.102-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.101-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.102-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -5466,6 +5466,17 @@ const HASSStudioEnergyDiagnostics=(()=>{
   const escape=value=>HASSStudioHA.escapeMarkup(value);
   const fmt=value=>typeof value==='number'&&Number.isFinite(value)
     ?(Math.abs(value)<.0005?'0.000':value.toFixed(3))+' kW':'—';
+  const errorReasons=new Set([
+    'invalid','unbalanced','imbalance','invalid_direction_or_power','invalid_derived_direction',
+    'medium_mismatch','bus_medium_mismatch','invalid_storage_coupling',
+    'building_child_exceeds_total','building_net_generation_insufficient','building_invalid_measurement',
+    'building_ambiguous_meter_path','aggregate_overlap','grid_disconnected_imbalance',
+    'converter_ac_charge_forbidden','converter_ac_charge_no_path','converter_invalid_ac_power',
+    'converter_ac_over_rating','converter_negative_losses','converter_pv_reading_conflict',
+    'converter_pv_battery_bus_overlap','dc_storage_bms_alarm',
+    'dc_storage_charge_limit_exceeded','dc_storage_discharge_limit_exceeded','dc_storage_low_soc_discharge',
+    'pv_dc_duplicate_mapping','pv_dc_wrong_medium','dc_storage_port_wrong_medium'
+  ]);
   const viewModel=(layout,hass,energyFlow=null)=>{
     const src=layout?.studio_layout||layout||{},options=normalize(src.energy_diagnostics);
     const result=energyFlow||HASSStudioEnergyFlow.resolve(src,hass);
@@ -5789,21 +5800,39 @@ const HASSStudioEnergyDiagnostics=(()=>{
     const loose=view.cables.filter(c=>!view.networks.some(n=>n.cables.includes(c)));
     const detached=o.show_cables&&loose.length?'<article><h5>'+escape(label('cables'))+'</h5>'+
       table(loose.map(c=>[c.name,label(c.reason||'unresolved_flow')]))+'</article>':'';
+    const enhanced=!!energyFlow?.balance?.inverterPower;
+    const namedNodes=enhanced?new Map((src.nodes||[]).map(n=>[n.id,n])):null;
+    const displayName=id=>{
+      const n=namedNodes?.get(id);
+      if(!n)return language==='en'?'Removed device':'Usunięte urządzenie';
+      const names=language==='en'?{inverter:'Inverter',power_grid:'Grid',distribution_board:'Distribution board',
+        building:'Building',energy_storage:'Battery',ev_charger:'EV charger'}:
+        {inverter:'Falownik',power_grid:'Sieć',distribution_board:'Rozdzielnia',
+        building:'Budynek',energy_storage:'Magazyn',ev_charger:'Ładowarka EV'};
+      return n.label||(Object.hasOwn(names,n.type)?names[n.type]:n.type);
+    };
     const warningList=o.show_warnings?'<article><h5>'+escape(label('warnings'))+
       ' ('+view.warnings.length+')</h5>'+
       (view.warnings.length?'<ul>'+view.warnings.map(w=>{
         const cable=view.cables.find(c=>c.id===w.connection_id);
-        const name=cable?.name||view.networks.flatMap(n=>n.devices)
+        const named=enhanced&&w.node_id?displayName(w.node_id):'';
+        const name=cable?.name||named||view.networks.flatMap(n=>n.devices)
           .find(d=>d.node_id===w.node_id)?.name||
           view.dcTerminals.find(t=>t.node_id===w.node_id)?.device_name||'';
+        const reason=w.diagnostic_reason||w.reason;
+        const error=enhanced&&(errorReasons.has(reason)||view.converters.some(c=>
+          c.converter_id===w.node_id&&c.status==='invalid'&&c.reason===reason));
         const link=mode==='editor'&&(w.connection_id||w.node_id)?
           '<button type="button" data-energy-jump="'+escape(w.connection_id||w.node_id)+
-          '" data-energy-jump-kind="'+(w.connection_id?'connection':'node')+'">'+
-          escape(name||'Pokaż na schemacie')+'</button>':escape(name);
+          '" data-energy-jump-kind="'+(w.connection_id?'connection':'node')+'"'+
+          (enhanced?' style="color:inherit"':'')+'>'+
+          escape(name||(enhanced&&language==='en'?'Show on diagram':'Pokaż na schemacie'))+'</button>':escape(name);
         const input=Number.isInteger(w.input_index)&&w.input_index>=0&&
           w.input_index<12?' · MPPT '+(w.input_index+1):'';
         const port=w.port_id?' · '+w.port_id:'';
-        return '<li>'+escape(label(w.diagnostic_reason||w.reason)+input+port)+
+        return (error?'<li data-severity="error" style="color:var(--error-color,#f87171)">'+
+          escape(language==='en'?'Error: ':'Błąd: '):enhanced?'<li data-severity="warning" style="color:var(--warning-color,#f0c56e)">':'<li>')+
+          escape(label(reason)+input+port)+
           (link?' · '+link:'')+'</li>';
       }).join('')+'</ul>':
         '<p>'+escape(label('noWarnings'))+'</p>')+'</article>':'';
@@ -7740,7 +7769,26 @@ const HASSStudioMetricForm=(()=>{
   }
   return html+'</div>';
  };
- return Object.freeze({render});
+ // Shared presentation-only palette: wires and universal readouts.
+ const palette=Object.freeze(['#E3BC63','#F87171','#FB923C','#FACC15','#4ADE80','#2DD4BF',
+   '#38BDF8','#818CF8','#C084FC','#F472B6','#E2E8F0','#64748B']);
+ const colorEditor=({title,key,value,field,esc,allowAuto=false,language='pl'})=>{
+   const pl=language==='pl',t=(a,b)=>pl?a:b;
+   const c=allowAuto&&value==='auto'?'auto':
+     typeof value==='string'&&/^#[a-f0-9]{6}$/i.test(value)?value.toUpperCase():'#38BDF8';
+   const sample=c==='auto'?'#E5EEF5':c;
+   return '<div class="ss-wire-colors"><strong>'+esc(title)+'</strong>'+
+     (allowAuto?'<button type="button" data-color-pick="'+esc(key)+'" data-color-value="auto" aria-pressed="'+(c==='auto')+'">'+esc(t('Automatyczny','Automatic'))+'</button>':'')+
+     '<div class="ss-color-palette">'+palette.map(hex=>
+       '<button type="button" data-color-pick="'+esc(key)+'" data-color-value="'+hex+
+       '" title="'+hex+'" aria-label="'+esc(t('Ustaw kolor ','Set color ')+hex)+'"'+
+       (hex===c?' aria-pressed="true"':' aria-pressed="false"')+
+       ' style="background:'+hex+'"></button>').join('')+'</div>'+
+     '<div class="ss-color-inputs">'+field(t('Próbnik','Color picker'),key+'_picker',sample,'color')+
+     field(allowAuto?t('Kolor (auto lub HEX)','Color (auto or HEX)'):t('Kolor HEX (#RRGGBB)','HEX color (#RRGGBB)'),
+       key+'_hex',c,'text',null,'maxlength="7" spellcheck="false"')+'</div></div>';
+ };
+ return Object.freeze({render,colorEditor});
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=HASSStudioMetricForm;
 
@@ -7861,6 +7909,11 @@ const HASSStudioReadoutInspector=(()=>{
     const toggle=(g,label,body)=>section(g,label,check(g+'.enabled',t('Włącz','Enable'),e[g].enabled)+(e[g].enabled?body():''),false,
       e[g].enabled?t('Włączone','Enabled'):t('Wyłączone','Disabled'));
     const numberField=(key,label,val,extra='step="any"')=>input(key,label,val,'number',extra);
+    const colorField=(key,label,value)=>HASSStudioMetricForm.colorEditor({
+      title:label,key,value,esc,allowAuto:true,language:lang,
+      field:(name,_key,val,type,_opts,extra='')=>input(key,name,val,type,
+        extra+(type==='text'?' data-readout-color="true"':''))
+    });
     const title=displayName(raw,catalog,reading,e);
     let basic=check('visible',t('Widoczny na schemacie','Visible on diagram'),e.visible)+
       input('name',t('Nazwa (pusta = automatyczna)','Name (empty = automatic)'),e.name,'text','maxlength="128"')+
@@ -7896,7 +7949,7 @@ const HASSStudioReadoutInspector=(()=>{
     markup+=toggle('style',t('Wygląd','Appearance'),()=>['name','value'].map(k=>{
       const label=k==='name'?t('Nazwa','Name'):t('Wartość','Value');
       return '<strong>'+esc(label)+'</strong>'+numberField('style.'+k+'_size',t('Rozmiar','Size'),e.style[k+'_size'],'min="6" max="120" step="any"')+
-        input('style.'+k+'_color',t('Kolor (auto lub #RRGGBB)','Color (auto or #RRGGBB)'),e.style[k+'_color'])+
+        colorField('style.'+k+'_color',t('Kolor','Color'),e.style[k+'_color'])+
         select('style.'+k+'_weight',t('Grubość','Weight'),e.style[k+'_weight'],[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
         check('style.'+k+'_italic',t('Kursywa','Italic'),e.style[k+'_italic']);
     }).join('')+select('style.align',t('Wyrównanie','Alignment'),e.style.align,[['left',t('Lewe','Left')],['center',t('Środek','Center')],['right',t('Prawe','Right')]])+
@@ -7912,11 +7965,11 @@ const HASSStudioReadoutInspector=(()=>{
     markup+=toggle('rules',t('Ostrzeżenia i alarmy','Warnings and alarms'),()=>note(t('Progi porównują wartość przed zaokrągleniem. Puste progi są nieaktywne.','Thresholds compare unrounded values. Empty thresholds are inactive.'))+
       input('rules.unit',t('Jednostka porównania (pusta = bez jednostki)','Comparison unit (empty = unitless)'),e.rules.unit,'text','maxlength="32"')+
       numberField('rules.hysteresis',t('Histereza','Hysteresis'),e.rules.hysteresis,'min="0" step="any"')+
-      input('rules.normal_color',t('Kolor normalny','Normal color'),e.rules.normal_color)+
+      colorField('rules.normal_color',t('Kolor normalny','Normal color'),e.rules.normal_color)+
       ['warning','alarm'].map(k=>'<strong>'+esc(k==='warning'?t('Ostrzeżenie','Warning'):t('Alarm','Alarm'))+'</strong>'+
         numberField('rules.'+k+'.low',t('Dolny próg','Low threshold'),e.rules[k].low)+
         numberField('rules.'+k+'.high',t('Górny próg','High threshold'),e.rules[k].high)+
-        input('rules.'+k+'.color',t('Kolor','Color'),e.rules[k].color)).join(''));
+        colorField('rules.'+k+'.color',t('Kolor','Color'),e.rules[k].color)).join(''));
     const issues=[...new Set([...e.issues,...(reading?.issues||[])])];
     if(issues.length)markup+=note(t('Sprawdź ustawienia: ','Check settings: ')+issues.join(', '));
     const blocked=HASSStudioReadoutCopy.compatibility(clipboard.readout,owner);
@@ -8663,20 +8716,7 @@ const HASSStudioEditorInspector = (() => {
           ' — rodzaj wybiera się w bibliotece połączeń.</p>';
         markup+=field(L.pipeWidth,'style_width',s.width,'range',null,'min="2" max="14" step="1"');
         if(!isHydraulic){
-          const palette=['#E3BC63','#F87171','#FB923C','#FACC15','#4ADE80','#2DD4BF',
-            '#38BDF8','#818CF8','#C084FC','#F472B6','#E2E8F0','#64748B'];
-          const colorEditor=(title,key,value)=>{
-            const c=HASSStudioPowerFlow.colorHex(value);
-            return '<div class="ss-wire-colors"><strong>'+title+'</strong>'+
-              '<div class="ss-color-palette">'+palette.map(hex=>
-                '<button type="button" data-color-pick="'+key+'" data-color-value="'+hex+
-                '" title="'+hex+'" aria-label="Ustaw kolor '+hex+'"'+
-                (hex===c?' aria-pressed="true"':' aria-pressed="false"')+
-                ' style="background:'+hex+'"></button>').join('')+'</div>'+
-              '<div class="ss-color-inputs">'+field('Próbnik',key+'_picker',c,'color')+
-              field('Kolor HEX (#RRGGBB)',key+'_hex',c,'text',null,'maxlength="7" spellcheck="false"')+
-              '</div></div>';
-          };
+          const colorEditor=(title,key,value)=>HASSStudioMetricForm.colorEditor({title,key,value,field,esc});
           markup+=colorEditor('Kolor przewodu','style_wire_color',s.color);
           markup+=colorEditor('Kolor animacji','anim_flow_color',a.flow_color);
         }
@@ -10447,6 +10487,16 @@ const HASSStudioDesignerController=(()=>{
     });
     listen(properties,'click',event=>{
       const button=event.target.closest('button');
+      if(selection?.type==='readout'&&button?.hasAttribute('data-color-pick')){
+        if(!HASSStudioReadoutInteraction.enabled(this._config)||drag)return;
+        const key=button.dataset.colorPick,value=button.dataset.colorValue;
+        // Reuse the validated readout change handler, not a second write path.
+        if(typeof value!=='string'||value!=='auto'&&!/^#[a-f0-9]{6}$/i.test(value))return;
+        const input=[...properties.querySelectorAll('input[data-readout-color="true"]')]
+          .find(el=>el.dataset.readoutField===key);
+        if(input){input.value=value;input.dispatchEvent(new Event('change',{bubbles:true}));}
+        return;
+      }
       if(button?.dataset.readoutAction){
         if(!HASSStudioReadoutInteraction.enabled(this._config)||!selection)return;
         const action=button.dataset.readoutAction,model=get();

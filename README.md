@@ -36,12 +36,32 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.101-dev**.
+Installed development build: **0.4.102-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 2ba4a2e4a633a2d7eb06498b65074020facd060f -->
+<!-- HASS-STUDIO-SOURCE: 5bb506404176b54d6b6deae23e29af2295b8f33e -->
+
+### 0.4.102-dev — od 0.4.101-dev
+
+**Nowe funkcje**
+- 18A.15.6A reuse wire palette for readouts and highlight diagnostic errors
+
+**Dokumentacja, testy i narzędzia**
+- verify actual shared wire palette instead of old inspector source location
+- load shared metric form in isolated connection inspector tests
+- apply reviewed diagnostic parity to large-layout performance gates
+- share narrowly scoped diagnostic parity across historical viewer gates
+- allow only reviewed versioned warning-list changes in viewer parity
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić falownik: encje HA, TEST 0/puste, MPPT oraz odczyty SVG.
+- Porównać bilans AC/DC oraz kierunki przepływów z poprzednią wersją.
+
+---
 
 ### 0.4.101-dev — od 0.4.97-dev
 
