@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.102-dev';
+const VERSION = '0.4.103-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.102-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.103-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -1572,13 +1572,14 @@ const HASSStudioTank = (() => {
     const points=[{height:100,t:measurements[0].t},...measurements,{height:0,t:measurements[measurements.length-1].t}];
     return points.map(p=>'<stop offset="'+(100-p.height)+'%" stop-color="'+color(p.t)+'"/>').join('');
   };
-  const badge = (p,h,at,kind,parentScale=1,edges=null) => {
+  const badge = (p,h,at,kind,parentScale=1,edges=null,history=false) => {
     const isSensor=kind==='sensor';
     const reading=isSensor?temperature(h,p.entity):null;
     const enabled=p.mode==='on'||(p.mode!=='off'&&active(h,p.entity));
     const powerState=state(h,p.power_entity),watts=powerState&&num(powerState.state)?Number(powerState.state):null;
     const powerUnit=powerState?.attributes?.unit_of_measurement;
-    const powerText=watts!==null && ['W','kW'].includes(powerUnit)?(watts/(powerUnit==='W'?1000:1)).toFixed(1)+' kW':(enabled?'ON':'OFF');
+    const showsPower=watts!==null && ['W','kW'].includes(powerUnit);
+    const powerText=showsPower?(watts/(powerUnit==='W'?1000:1)).toFixed(1)+' kW':(enabled?'ON':'OFF');
     const value=isSensor?(reading===null?'—':reading.toFixed(1)+'°'):powerText;
     const caption=String(p.label||'').slice(0,28),wide=Math.max(38,22+value.length*5.4,caption.length*4.5+12);
     const side=p.side==='right'?'right':p.side==='inside'?'inside':'left';
@@ -1590,7 +1591,8 @@ const HASSStudioTank = (() => {
     const icon=isSensor?'<path d="M0 -6v9a4 4 0 1 0 4 0v-9a2 2 0 0 0-4 0ZM2 -2v7" fill="none" stroke="white" stroke-width="1.2" stroke-linecap="round"/>':
       '<path d="M3 -7L-2 1H2L0 8L7 -2H3Z" fill="white"/>';
     const marker=side==='left'?(edges?.markerLeft??30):side==='right'?(edges?.markerRight??90):at.x;
-    return '<g class="ss-tank-badge ss-temperature-badge"'+(p.entity?' data-more="'+safe(p.entity)+'"':'')+
+    const badgeEntity=history?HASSStudioHA.entityId(!isSensor&&showsPower?p.power_entity:p.entity):p.entity;
+    return '<g class="ss-tank-badge ss-temperature-badge"'+(badgeEntity?' data-more="'+safe(badgeEntity)+'"':'')+
       ' transform="translate('+at.x+' '+at.y+') scale('+scale+') translate('+(-at.x)+' '+(-at.y)+')">'+
       (side==='inside'?'':'<path d="M'+marker+' '+at.y+'H'+(side==='left'?x:x)+'" stroke="'+bg+'" stroke-width="1.3"/>')+
       '<circle cx="'+marker+'" cy="'+at.y+'" r="2.5" fill="'+bg+'" stroke="#ebf3ff" stroke-width=".9"/>'+
@@ -1735,7 +1737,7 @@ const HASSStudioTank = (() => {
       '<path d="M'+(x+2.5)+' '+(top+7)+'v'+(ht-14)+'" stroke="#fff" stroke-width="2.2" stroke-opacity=".3"/>'+
       '<path d="M'+(x+w-2.5)+' '+(top+7)+'v'+(ht-14)+'" stroke="#fff" stroke-width="1.3" stroke-opacity=".3"/></g>';
   };
-  const render=(n,h) => {
+  const render=(n,h,history=false) => {
     const parts=Array.isArray(n.parts)?n.parts:[];
     const base='sst'+ident(n.id),defs=[],barriers=boundaries(parts),zones=regions(barriers);
     defs.push('<linearGradient id="'+base+'Steel" x1="0" y1="0" x2="1" y2="0">'+
@@ -1780,7 +1782,7 @@ const HASSStudioTank = (() => {
       else if(p.kind==='inner_tank')geometry=innerTank(p,n,h,base,defs);
       else if(p.kind==='baffle_horizontal'||p.kind==='baffle_vertical')geometry=plate(p,at,base);
       const overlay=(p.kind==='sensor'||p.kind==='heater')?
-        badge(p,h,remap(at),p.kind,n.scale,edges):'';
+        badge(p,h,remap(at),p.kind,n.scale,edges,history):'';
       return '<g class="ss-tank-part-layer" data-layer="'+index+'" data-part-id="'+safe(p.id||'')+'">'+
         (geometry?'<g class="ss-tank-part-geometry" transform="'+transform+'">'+geometry+'</g>':'')+
         overlay+'</g>';
@@ -2128,7 +2130,7 @@ const HASSStudioPellet = (() => {
       r.power.value>=10?r.power.value.toFixed(1):r.power.value.toFixed(2);
     return 'PRACA '+n+r.power.unit;
   };
-  const render=(node,hass)=>{
+  const render=(node,hass,history=false)=>{
     const r=readings(node,hass),actual=r.temp;
     const t=actual===null?null:clamp(actual,20,90,20),amount=t===null?0:(t-20)/70;
     const arc=t===null?0:46+amount*118,hue=118-amount*95;
@@ -2139,21 +2141,25 @@ const HASSStudioPellet = (() => {
     const bindings={'pellet-level-warning':{visibility:low?'visible':'hidden'}};
     for(let i=1;i<=5;i++){
       const on=known&&r.level>=[18,38,58,78,98][i-1];
-      bindings['pellet-level-'+i]={opacity:r.unassigned?'.85':known?'1':'.35',
+      bindings['pellet-level-'+i]={...(history&&HASSStudioHA.entityId(node.pellet_level_entity)?{'data-more':node.pellet_level_entity}:{}),opacity:r.unassigned?'.85':known?'1':'.35',
         fill:r.unassigned?'#4a86a8':!known?'#65727c':
           on?(low?'#ed4d47':r.level<=40?'#efa647':r.level<=60?'#e8cf50':'#42db8a'):'#46535d'};
     }
     const color=r.alarm?'#ff9a58':!r.known?'#9edbff':r.state==='burning'?'#7ce2aa':r.state==='off'?'#a4c3d8':'#e9c476';
     const led=r.alarm?'#ff8e41':!r.known?'#4a93bb':r.state==='burning'?'#44da94':r.state==='off'?'#678598':'#e6b751';
     const feed=r.feeder===true?'#5ae6ab':r.feeder===false?'#516477':'#4c82a5';
+    const entityId=HASSStudioHA.entityId;
+    // The text is a composite display; its click follows the metric actually shown.
+    const burnerHistory=r.alarm?entityId(node.pellet_alarm_entity):
+      r.power&&r.known&&['burning','off'].includes(r.state)?entityId(node.pellet_burner_power_entity):entityId(node.burner_entity);
     const image=HASSStudioSvg.namespaceIds(
       HASSStudioSvg.inject(
         HASSStudioSvg.apply(HASSStudioIconTemplates.pellet,{
-          tempValue:{text:actual===null?'—':actual.toFixed(1)+'°'},
+          tempValue:{text:actual===null?'—':actual.toFixed(1)+'°',...(history&&HASSStudioHA.entityId(node.entity)?{'data-more':node.entity}:{})},
           pelletTestIndicator:{visibility:r.test?'visible':'hidden'},
           burnerStatusText:{text:burnerLabel(r),fill:color,
-            'data-more':!r.test&&node.burner_entity?node.burner_entity:''},
-          burnerStatusLed:{fill:led},pelletFeedLed:{fill:feed},
+            'data-more':history?burnerHistory:!r.test&&node.burner_entity?node.burner_entity:''},
+          burnerStatusLed:{fill:led,...(history&&HASSStudioHA.entityId(node.burner_entity)?{'data-more':node.burner_entity}:{})},pelletFeedLed:{fill:feed,...(history&&HASSStudioHA.entityId(node.pellet_feeder_entity)?{'data-more':node.pellet_feeder_entity}:{})},
           ...bindings,
           statusArc:{stroke:t===null?'#60b5da':'hsl('+hue.toFixed(1)+' 88% 48%)',
             'stroke-dasharray':arc.toFixed(1)+' 176'}
@@ -2203,7 +2209,7 @@ const HASSStudioHeatPump = (()=>{
       width:base.width*sx,height:(hasTestBadge?92-base.y:base.height)*sy,
       labelY:cy+((hasTestBadge?109.5:base.labelY)-cy)*sy,centerX:cx,centerY:cy,sx,sy};
   };
-  const render=(node,hass)=>{
+  const render=(node,hass,history=false)=>{
     const manual=node.energy_mode==='test'||(node.energy_mode==null&&node.hp_test_mode===true);
     const kw=HASSStudioHA.powerInput(node,hass,node.hp_power_entity,node.hp_manual_kw,
       node.hp_test_mode?'manual':'live').kw;
@@ -2226,8 +2232,8 @@ const HASSStudioHeatPump = (()=>{
         hpAuraOutline: { 'stroke-opacity': aura },
         fanGlowRing: { 'stroke-opacity': glow },
         bladeRotor: { class: powered ? 'ss-hp-rotating' : 'ss-hp-still', style: rotorStyle },
-        powerValueDisplay: { text: kwLabel },
-        fanSpeedDisplay: { text: percentLabel },
+        powerValueDisplay: { text: kwLabel,...(history&&HASSStudioHA.entityId(node.hp_power_entity)?{'data-more':node.hp_power_entity}:{}) },
+        fanSpeedDisplay: { text: percentLabel,...(history&&HASSStudioHA.entityId(node.hp_fan_entity)?{'data-more':node.hp_fan_entity}:{}) },
         fanSpeedBar: { width: (206 * pct / 100).toFixed(1) }
       }), prefix
     );
@@ -2265,7 +2271,7 @@ const HASSStudioGasBoiler=(()=>{
       width:110*sx,height:326*sy,
       labelY:cy+(238-cy)*sy,readingY:cy+(250-cy)*sy,centerX:cx,centerY:cy,sx,sy};
   };
-  const render=(node,hass)=>{
+  const render=(node,hass,history=false)=>{
     const t=temperature(hass,node.entity);
     const measured=modulation(hass,node.gas_draw_entity);
     const percent=burnerEnabled(hass,node.burner_entity)?measured===null?0:measured:0;
@@ -2282,20 +2288,21 @@ const HASSStudioGasBoiler=(()=>{
     const gasGlow=(active?.06+.3*fraction+.10*intensity:0).toFixed(2);
     const aura=(active?.04+.22*intensity*visualStrength:.015).toFixed(3);
     const namespace='ssgas'+String(node.id||'gas').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,28);
+    const action=id=>history&&HASSStudioHA.entityId(id)?{'data-more':id}:{};
     const bindings = {
       gasAuraOutline: { 'stroke-opacity': aura },
-      frontIcon: { opacity: frontOpacity },
+      frontIcon: { opacity: frontOpacity, ...action(node.burner_entity) },
       frontIconGlow: { opacity: frontGlow },
       displayFlameGroup: {
         transform: flameTransform,
         opacity: active ? '1' : '0'
       },
       displayFlameGlow: { opacity: gasGlow },
-      tempValueDisplay: { text: t === null ? '—' : t.toFixed(1) + '°' }
+      tempValueDisplay: { text: t === null ? '—' : t.toFixed(1) + '°', ...action(node.entity) }
     };
     for (let level = 1; level <= 4; level++) {
       bindings['barLevel' + level] = {
-        opacity: active && percent > (level - 1) * 25 ? '1' : '0.16'
+        opacity: active && percent > (level - 1) * 25 ? '1' : '0.16', ...action(node.gas_draw_entity)
       };
     }
     const image = HASSStudioSvg.namespaceIds(
@@ -2379,7 +2386,7 @@ const HASSStudioElectricBoiler=(()=>{
     return markup;
   };
   const TICKS=ticks();
-  const render=(node,h)=>{
+  const render=(node,h,history=false)=>{
     const kw=power(h,node.electric_power_entity);
     const t=temperature(h,node.entity);
     const percent=node.energy_mode==='test'&&kw!==null?
@@ -2392,10 +2399,10 @@ const HASSStudioElectricBoiler=(()=>{
       HASSStudioSvg.inject(
         HASSStudioSvg.apply(HASSStudioIconTemplates.electricBoiler, {
           lightningGlow: { opacity: active ? (.10 + glow * .34).toFixed(2) : '0.03' },
-          powerKwDisplay: { text: kw === null ? '—' : kw.toFixed(2) + ' kW' },
+          powerKwDisplay: { text: kw === null ? '—' : kw.toFixed(2) + ' kW',...(history&&HASSStudioHA.entityId(node.electric_power_entity)?{'data-more':node.electric_power_entity}:{}) },
           knobIndicator: { transform: 'rotate(' + knob.toFixed(2) + ' 560 960)' },
-          powerPercentText: { text: percent === null ? '—' : Math.round(percent) + '%' },
-          waterTempDisplay: { text: t === null ? '—' : t.toFixed(1) + '°C' }
+          powerPercentText: { text: percent === null ? '—' : Math.round(percent) + '%',...(history&&HASSStudioHA.entityId(node.electric_load_entity)?{'data-more':node.electric_load_entity}:{}) },
+          waterTempDisplay: { text: t === null ? '—' : t.toFixed(1) + '°C',...(history&&HASSStudioHA.entityId(node.entity)?{'data-more':node.entity}:{}) }
         }), { powerRing: ringSegments(percent), tickMarks: TICKS }
       ), namespace
     );
@@ -2585,8 +2592,8 @@ const HASSStudioPowerGrid=(()=>{
   return {x,y,width:right-x,height:bottom-y,body,panel,panelBounds,centerX:82,labelY:bottom+14,readingY:bottom+28};
  };
  const fmt=(v,d=1)=>v===null?'—':num(v,-100000,100000,0).toFixed(d);
- const cell=(x,y,text,alert=false,anchor='end')=>'<text x="'+x+'" y="'+y+'" text-anchor="'+anchor+'" font-size="10.5" font-family="Arial,sans-serif" font-weight="600" fill="'+(alert?'#ff6c69':'#dce8f2')+'">'+esc(text)+'</text>';
- const render=(node,hass)=>{
+ const cell=(x,y,text,alert=false,anchor='end',entity='')=>'<text'+(HASSStudioHA.entityId(entity)?' data-more="'+HASSStudioHA.entityId(entity)+'" cursor="pointer"':'')+' x="'+x+'" y="'+y+'" text-anchor="'+anchor+'" font-size="10.5" font-family="Arial,sans-serif" font-weight="600" fill="'+(alert?'#ff6c69':'#dce8f2')+'">'+esc(text)+'</text>';
+ const render=(node,hass,history=false)=>{
   const data=resolve(node,hass),c=data.config,g=geometry(node);
   const pref=node?.id?'ssgrid'+String(node.id).replace(/[^a-zA-Z0-9_-]/g,''):'ssgridstandalone';
   const dark=c.theme==='dark'||(c.theme==='auto'&&hass?.themes?.darkMode===true);
@@ -2602,8 +2609,8 @@ const HASSStudioPowerGrid=(()=>{
    const p=data.phase['l'+n],rowY=yy;
    rows.push('<g'+(p.voltageAlert?'':'')+'>'+
      cell(13,rowY,'L'+n,false,'start')+
-     (c.show_v?cell(c.show_a?101:148,rowY,fmt(p.v)+' V',p.voltageAlert):'')+
-     (c.show_a?cell(149,rowY,fmt(p.a)+' A'):'')+
+     (c.show_v?cell(c.show_a?101:148,rowY,fmt(p.v)+' V',p.voltageAlert,'end',history?c.entities['l'+n+'_v']:''):'')+
+     (c.show_a?cell(149,rowY,fmt(p.a)+' A',false,'end',history?c.entities['l'+n+'_a']:''):'')+
      (p.voltageAlert?'<path d="M150 '+(rowY-12)+' l6 11 h-12Z" fill="#ff6c69"/>':'')+'</g>');
    yy+=27;
   }
@@ -2617,7 +2624,7 @@ const HASSStudioPowerGrid=(()=>{
    const flagAlert=(k==='grid_status'&&v===false)||((k==='phase_loss'||k==='voltage_alarm')&&v===true);
    const desc=flags.includes(k)?(v===null?'—':k==='grid_status'?(v?'Dostępna':'Brak'):v?'TAK':'NIE'):
      fmt(v,k==='frequency'?2:k==='power_factor'?2:2)+' '+(extraUnits[k]||'');
-   extraRows.push(cell(13,yy,extraNames[k],false,'start')+cell(149,yy,desc,flagAlert)+(flagAlert?'<path d="M151 '+(yy-12)+' l5 9 h-10Z" fill="#ff6c69"/>':''));
+   extraRows.push(cell(13,yy,extraNames[k],false,'start')+cell(149,yy,desc,flagAlert,'end',history?c.entities[k]:'')+(flagAlert?'<path d="M151 '+(yy-12)+' l5 9 h-10Z" fill="#ff6c69"/>':''));
    yy+=20;
   }
   const panelSvg=c.show_panel?'<g transform="translate('+g.panel.x+' '+g.panel.y+') scale('+c.panel_scale+')">'+
@@ -2657,7 +2664,7 @@ const HASSStudioRadiator=(()=>{
   const c=normalize(node),body={x:0,y:0,width:176,height:132};
   return {...body,centerX:88,labelY:146,readingY:162};
  };
- const render=(node,hass)=>{
+ const render=(node,hass,history=false)=>{
   const {c,temp,open}=data(node,hass);
   const tpl=typeof HASSStudioIconTemplates!=='undefined'?HASSStudioIconTemplates.radiator:null;
   if(!tpl)return '<rect width="176" height="132" rx="10" fill="#9fb7c7"/>';
@@ -2678,6 +2685,12 @@ const HASSStudioRadiator=(()=>{
   // Remove duplicated captions, retaining the original design's ring readings.
   svg=svg.replace(/(<text\b[^>]*x="1040"[^>]*>[\s\S]*?<\/text>)/g,'');
   svg=svg.replace(/(<text\b[^>]*\bid="(?:tempLarge|openLarge)"[^>]*>[\s\S]*?<\/text>)/g,'');
+  if(history){
+    const bindings={};for(const [id,entity] of [['tempText',c.temperature_entity],['openText',c.valve_entity],['valveStatus',c.valve_entity]]){
+      if(HASSStudioHA.entityId(entity))bindings[id]={'data-more':entity};
+    }
+    if(Object.keys(bindings).length)svg=HASSStudioSvg.apply(svg,bindings);
+  }
   const screenScale=c.display_scale,screenPivotX=960,screenPivotY=355;
   // Counter-reflect only the display assembly, keeping its typography legible.
   const readableMirror=c.mirror_horizontal?'translate(1920 0) scale(-1 1) ':'';
@@ -2754,8 +2767,9 @@ const HASSStudioManifold=(()=>{
   };
   const use=(name,x,y,transform='')=>
     '<use href="#'+name+'" transform="translate('+x+' '+y+')'+transform+'"/>';
-  const renderStandalone=raw=>{
+  const renderStandalone=(raw,history=false)=>{
     const c=normalize(raw),box=geometry(c),xs=box.centers,art=source();
+    const bind=(loop,key,value)=>({text:value,...(history&&HASSStudioHA.entityId(loop.entities[key])?{'data-more':loop.entities[key]}:{})});
     const railWidth=160+(c.count-1)*c.pitch;
     const plural=c.count===1?'obieg':c.count<5?'obiegi':'obiegów';
     const title=instance(art,'mf-title-template',{
@@ -2785,7 +2799,7 @@ const HASSStudioManifold=(()=>{
       const water=loop.flow===null?0:number(loop.flow/5*58,0,58,0);
       const meter=instance(art,'mf-flowmeter-template',{
         'mf-flow-fill':{y:-27-water,height:water},
-        'mf-flow-text':{text:f(loop.flow)+' l/min'}
+        'mf-flow-text':bind(loop,'flow',f(loop.flow)+' l/min')
       },i+1);
       return '<g class="mf-flowmeter" data-circuit="'+(i+1)+'" transform="translate('+x+' 283)">'+meter+'</g>';
     }).join('');
@@ -2794,10 +2808,10 @@ const HASSStudioManifold=(()=>{
       if(!loop.display)return '';
       const panel=instance(art,'mf-display-template',{
         'mf-display-title':{text:'OBIEG '+(i+1)},
-        'mf-display-supply':{text:f(loop.tempOut)+'°C'},
-        'mf-display-return':{text:f(loop.tempReturn)+'°C'},
-        'mf-display-flow':{text:f(loop.flow)+' l/min'},
-        'mf-display-open':{text:(loop.open===null?'—':Math.round(loop.open))+'% OTW.'}
+        'mf-display-supply':bind(loop,'tempOut',f(loop.tempOut)+'°C'),
+        'mf-display-return':bind(loop,'tempReturn',f(loop.tempReturn)+'°C'),
+        'mf-display-flow':bind(loop,'flow',f(loop.flow)+' l/min'),
+        'mf-display-open':bind(loop,'open',(loop.open===null?'—':Math.round(loop.open))+'% OTW.')
       },i+1);
       const scale=Math.max(.4,Math.min(1.5,c.display_scale*loop.display_scale));
       return '<g class="mf-display" data-circuit="'+(i+1)+'" transform="translate('+x+' 418) scale('+scale+')">'+panel+'</g>';
@@ -2828,9 +2842,9 @@ const HASSStudioManifold=(()=>{
     })};
   };
   const formatValue=(x,decimals=1)=>x===null?'—':Number(x).toFixed(decimals);
-  const renderNode=(node,h)=>{
+  const renderNode=(node,h,history=false)=>{
     const c=resolve(node,h),g=geometry(c);
-    let xml=renderStandalone(c);
+    let xml=renderStandalone(c,history);
     // Live values have already been resolved; the SVG remains display-only.
     const fragment=HASSStudioSvg.fragment(xml);
     const unique='ssmanifold'+String(node?.id||'test').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,25)+'-';
@@ -3769,11 +3783,15 @@ const HASSStudioInverterRenderer=(()=>{
  const esc=value=>HASSStudioHA.escapeMarkup(value,'&apos;',false);
  const fmt=(v,d=0)=>v===null?'—':Number(v).toFixed(d);
  const kw=v=>v===null?'—':Math.abs(v)>=10?fmt(v,1)+'kW':fmt(v,2)+'kW';
- const svgRow=(q,index)=>'<g class="inv-pv-row" transform="translate(0 '+(119+index*10)+')">'+
+ const svgRow=(q,index,history=false)=>'<g class="inv-pv-row" transform="translate(0 '+(119+index*10)+')">'+
    '<text x="104" y="0" font-size="7.4" fill="#86d6fa" font-family="Arial,sans-serif">'+esc(q.name.slice(0,6))+'</text>'+
    '<text x="197" y="0" text-anchor="end" font-size="7.5" fill="#c9f5ff" font-family="Arial,sans-serif">'+
-   esc(fmt(q.voltage)+'V  '+fmt(q.current,1)+'A  '+(q.watts===null?'—':fmt(q.watts))+'W')+'</text></g>';
- const extra=(d,h)=>{
+   (history&&['voltage','current','power'].some(k=>HASSStudioHA.entityId(q.entities?.[k]))?
+     [['voltage',fmt(q.voltage)+'V'],['current',fmt(q.current,1)+'A'],['power',(q.watts===null?'—':fmt(q.watts))+'W']].map(([key,value])=>{
+       const id=HASSStudioHA.entityId(q.entities?.[key]);
+       return '<tspan'+(id?' data-more="'+esc(id)+'" cursor="pointer"':'')+'>'+esc(value)+'</tspan>';
+     }).join('  '):esc(fmt(q.voltage)+'V  '+fmt(q.current,1)+'A  '+(q.watts===null?'—':fmt(q.watts))+'W'))+'</text></g>';
+ const extra=(d,h,history=false)=>{
    const c=d.c,all=c.panel_rows,hgt=panelHeight(c),w=PANEL_WIDTH;
    const x=c.extra_position==='left'?-w*c.extra_scale-10:310,y=65;
    const panel=['<g id="inv-diagnostic-panel" transform="translate('+x+' '+y+') scale('+c.extra_scale+')">',
@@ -3783,7 +3801,7 @@ const HASSStudioInverterRenderer=(()=>{
      const y=39+i*ROW_HEIGHT,label=labelFor(q),v=readingFor(q,d,h);
      panel.push('<g class="inv-metric-row" data-row="'+i+'" data-key="'+esc(q.key)+'">');
      panel.push('<text x="10" y="'+y+'" fill="#79d5fc" font-family="Arial,sans-serif" font-size="10">'+esc(label.slice(0,32))+'</text>');
-     panel.push('<text x="'+(w-9)+'" y="'+y+'" text-anchor="end" fill="'+(v.known?'#e4f7ff':'#8ca9b8')+'" font-family="Arial,sans-serif" font-size="10">'+esc(v.text)+'</text></g>');
+     panel.push('<text'+(history&&HASSStudioHA.entityId(q.entity)?' data-more="'+esc(q.entity)+'"':'')+' x="'+(w-9)+'" y="'+y+'" text-anchor="end" fill="'+(v.known?'#e4f7ff':'#8ca9b8')+'" font-family="Arial,sans-serif" font-size="10">'+esc(v.text)+'</text></g>');
    });
    if(!all.length)panel.push('<text x="10" y="39" font-size="10" fill="#8ca9b8">Brak wybranych parametrów</text>');
    return panel.join('')+'</g>';
@@ -3803,18 +3821,19 @@ const HASSStudioInverterRenderer=(()=>{
    return {x:c.show_extra&&c.extra_position==='left'?-side:0,y:0,
      width:w+side,height:lower,centerX:75,labelY:lower+15,readingY:lower+29};
  };
- const render=(node,h,universal=false,acObservation=null,language='pl')=>{
+ const render=(node,h,universal=false,acObservation=null,language='pl',history=false)=>{
    const d=data(node,h,acObservation),c=d.c,suppressed=migrated(node,universal);
    const showExtra=c.show_extra&&!suppressed,offset=suppressed?leftOffset(c):0;
    let source=typeof HASSStudioIconTemplates!=='undefined'?HASSStudioIconTemplates.inverter:null;
    if(!source)return '<rect width="150" height="150" fill="#99a"/>';
    const shown=d.inputs.filter(x=>x.visible).slice(0,3);
-   const rowMarkup=shown.map(svgRow).join('')+
+   const rowMarkup=shown.map((q,i)=>svgRow(q,i,history)).join('')+
      (d.inputs.filter(x=>x.visible).length>3?'<text x="194" y="147" text-anchor="end" fill="#79d5fc" font-size="7">więcej…</text>':'');
-   source=HASSStudioSvg.inject(source,{'inv-pv-rows':rowMarkup,'inv-extra-panel':showExtra?extra(d,h):''});
+   source=HASSStudioSvg.inject(source,{'inv-pv-rows':rowMarkup,'inv-extra-panel':showExtra?extra(d,h,history):''});
    const led=d.state==='generating'||d.state==='active'?'#4cd6ff':d.state==='standby'?'#ff9b32':
      d.state==='alarm'||d.state==='model_error'?'#f04444':'#7e929f';
    const screen=HASSStudioSvg.parameterBindings(parameters.core,{ac_power:d.power},{ac_power:v=>acObservation?.source==='estimated'&&v!==null?'≈ '+kw(v):kw(v)});
+   if(history&&HASSStudioHA.entityId(c.entities.ac_power))screen[parameters.core.ac_power.svg.id]['data-more']=c.entities.ac_power;
    source=HASSStudioSvg.apply(source,{...screen,
      'inv-led':{fill:led},'inv-led-glow':{fill:led},
      'inv-alert':{visibility:d.fault||d.state==='model_error'?'visible':'hidden'}});
@@ -3981,7 +4000,7 @@ const HASSStudioEnergyStorageRenderer=(()=>{
   const {data}=HASSStudioEnergyStorage;
   const geometry=()=>({x:0,y:0,width:150,height:150,centerX:75,labelY:164,readingY:177});
   const formatPower=power=>power===null?'—':(power>0?'+':'')+(Math.abs(power)<10?power.toFixed(1):power.toFixed(0))+' kW';
-  const render=(node,h)=>{
+  const render=(node,h,history=false)=>{
     const d=data(node,h);
     const source=typeof HASSStudioIconTemplates!=='undefined'?HASSStudioIconTemplates.energyStorage:null;
     if(!source)return '<rect x="20" y="20" width="110" height="120" fill="#7185a4"/>';
@@ -3991,6 +4010,9 @@ const HASSStudioEnergyStorageRenderer=(()=>{
       'battery-led':{fill:d.state==='alarm'?'#ff4444':d.state==='warning'?'#ffba42':d.state==='unknown'?'#7e8f9d':'#6cffad'},
       'battery-warning':{visibility:d.c.show_alarm&&d.alarms.length?'visible':'hidden'}
     };
+    if(history)for(const [id,key] of [['battery-soc-text','soc'],['battery-power-text','power']]){
+      const entity=HASSStudioHA.entityId(d.c.entities[key]);if(entity)bindings[id]['data-more']=entity;
+    }
     for(let n=1;n<=4;n++){
       const on=n<=d.level;
       const red=on&&n===1&&d.state!=='normal'&&d.state!=='unknown';
@@ -4099,16 +4121,22 @@ const HASSStudioEVCharger=(()=>{
  };
  const fmt=(x,d=1)=>x===null?'—':Number(x).toFixed(d);
  const esc=value=>HASSStudioHA.escapeMarkup(value,'&apos;',false);
- const details=d=>{
+ const details=(d,history=false)=>{
   const c=d.c,values=d.diagnostics;
   const rows=[['Moc',d.power,'kW'],['Sesja',d.session,'kWh'],['Dzisiaj',values.daily_energy,'kWh'],['Miesiąc',values.monthly_energy,'kWh'],['Razem',values.total_energy,'kWh'],['Temperatura',values.temperature,'°C'],['SOC auta',values.vehicle_soc,'%']];
   for(let i=1;i<=c.phases;i++){rows.push(['L'+i+' napięcie',values['voltage_l'+i],'V']);rows.push(['L'+i+' prąd',values['current_l'+i],'A']);}
+  const historyAttr=i=>{
+    const keys=['power','session_energy','daily_energy','monthly_energy','total_energy','temperature','vehicle_soc'];
+    const key=i<7?keys[i]:((i-7)%2?'current':'voltage')+'_l'+(1+Math.floor((i-7)/2));
+    const id=HASSStudioHA.entityId(c.entities[key]);
+    return id?' data-more="'+esc(id)+'"':'';
+  };
   const height=32+rows.length*15;
   const x=c.extra_position==='left'?-190:306;
   return '<g id="ev-extended" transform="translate('+x+' 35) scale('+c.extra_scale+')"><rect width="185" height="'+height+'" rx="9" fill="#0c1c2a" stroke="#458d9c"/>'+
    '<text x="9" y="20" fill="#a5e4e8" font-size="11" font-family="Arial" font-weight="bold">ŁADOWARKA EV · ODCZYTY</text>'+
    rows.map(([name,num,unit],i)=>'<text x="9" y="'+(39+i*15)+'" font-size="10" font-family="Arial" fill="#b7d2de">'+esc(name)+'</text>'+
-      '<text x="178" y="'+(39+i*15)+'" font-size="10" font-family="Arial" text-anchor="end" fill="#e6ffff">'+
+      '<text'+(history?historyAttr(i):'')+' x="178" y="'+(39+i*15)+'" font-size="10" font-family="Arial" text-anchor="end" fill="#e6ffff">'+
       esc(num===null?'—':fmt(num,unit==='kWh'?2:1)+' '+unit)+'</text>').join('')+'</g>';
  };
  // The old nested SVG shifts the body right when the panel is on the left.
@@ -4124,22 +4152,22 @@ const HASSStudioEVCharger=(()=>{
   const c=normalize(node),span=c.show_extra?(185*c.extra_scale+6)/2:0;
   return {x:c.show_extra&&c.extra_position==='left'?-span:0,y:0,width:bodyGeometry().width+span,height:bodyGeometry().height,centerX:75,labelY:165,readingY:179};
  };
- const render=(node,h,universal=false)=>{
+ const render=(node,h,universal=false,history=false)=>{
   const d=data(node,h),c=d.c,suppressed=migrated(node,universal);
   const showExtra=c.show_extra&&!suppressed,offset=suppressed?leftOffset(c):0;
   let source=typeof HASSStudioIconTemplates!=='undefined'?HASSStudioIconTemplates.evCharger:null;
   if(!source)return '<rect x="20" y="20" width="110" height="110" fill="#adc9db"/>';
   const color=d.status==='charging'?'#54dfa0':d.status==='fault'?'#ec4848':d.status==='unknown'?'#8195a0':'#f5a438';
   source=HASSStudioSvg.apply(source,{
-    'ev-power-text':{text:d.power===null?'—':fmt(d.power,Math.abs(d.power)<10?1:0)+' kW'},
-    'ev-session-text':{text:d.session===null?'—':fmt(d.session,1)+' kWh'},
+    'ev-power-text':{text:d.power===null?'—':fmt(d.power,Math.abs(d.power)<10?1:0)+' kW',...(history&&HASSStudioHA.entityId(c.entities.power)?{'data-more':c.entities.power}:{})},
+    'ev-session-text':{text:d.session===null?'—':fmt(d.session,1)+' kWh',...(history&&HASSStudioHA.entityId(c.entities.session_energy)?{'data-more':c.entities.session_energy}:{})},
     'ev-led':{fill:color},'ev-alarm':{visibility:d.fault?'visible':'hidden'}
   });
   if(c.animate&&d.status==='charging')source=source.replace('<g id="ev-bolt"','<g class="ss-ev-charging" id="ev-bolt"');
   source=HASSStudioReadoutScale.namedGroup(source,'ev-charger-display',145,108,c.display_scale);
   const prefix='ssev'+String(node?.id||'preview').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,24)+'-';
   source=HASSStudioSvg.namespaceIds(source,prefix);
-  const extended=showExtra?details(d):'';
+  const extended=showExtra?details(d,history):'';
   const extra=showExtra?185*c.extra_scale+6:0,left=showExtra&&c.extra_position==='left'?-extra:0;
   return '<svg'+(offset?' x="'+offset+'"':'')+' width="'+(150+extra/2)+'" height="150" viewBox="'+left+' 0 '+(300+extra)+' 300" preserveAspectRatio="xMidYMid meet">'+source+extended+'</svg>';
  };
@@ -4298,7 +4326,7 @@ const HASSStudioBuilding=(()=>{
   return {c,power,daily,measurement:c.measurement};
  };
  const geometry=()=>({x:0,y:0,width:150,height:150,centerX:75,labelY:163,readingY:177});
- const render=(node,h)=>{
+ const render=(node,h,history=false)=>{
   const type=['house','garage','workshop'].includes(node?.variant)?node.variant:'house',d=data(node,h);
   const template=typeof HASSStudioIconTemplates==='undefined'?null:HASSStudioIconTemplates['building'+type[0].toUpperCase()+type.slice(1)];
   if(!template)return '<rect width="150" height="150" fill="#6a86a6"/>';
@@ -4308,10 +4336,11 @@ const HASSStudioBuilding=(()=>{
   }
   const text=x=>String(x).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[ch]));
   const label=d.power===null?'—':d.power.toFixed(d.power<10?2:1)+' kW';
-  const daily=d.daily===null?'':'<text x="150" y="278" text-anchor="middle" font-size="15" fill="#9ecfe9">'+text(d.daily.toFixed(1)+' kWh / dzień')+'</text>';
+  const attr=id=>history&&HASSStudioHA.entityId(id)?' data-more="'+HASSStudioHA.entityId(id)+'" cursor="pointer"':'';
+  const daily=d.daily===null&&!(history&&HASSStudioHA.entityId(d.c.daily_entity))?'':'<text'+attr(d.c.daily_entity)+' x="150" y="278" text-anchor="middle" font-size="15" fill="#9ecfe9">'+text(d.daily===null?'—':d.daily.toFixed(1)+' kWh / dzień')+'</text>';
   const box=d.c.show_readout?'<g id="building-readout" transform="translate(150 262) scale('+d.c.readout_scale+') translate(-150 -262)">'+
    '<rect x="104" y="248" width="92" height="24" rx="9" fill="#0b2136" stroke="#72b7da" opacity=".92"/>'+
-   '<text x="150" y="264" text-anchor="middle" font-family="Arial,sans-serif" font-size="15" fill="#cbf8ff" font-weight="bold">'+text(label)+'</text>'+daily+'</g>':'';
+   '<text'+attr(d.c.power_entity)+' x="150" y="264" text-anchor="middle" font-family="Arial,sans-serif" font-size="15" fill="#cbf8ff" font-weight="bold">'+text(label)+'</text>'+daily+'</g>':'';
   const prefix='ssbuilding'+String(node?.id||'preview').replace(/[^a-zA-Z0-9_-]/g,'').slice(0,24)+'-';
   graphic=HASSStudioSvg.namespaceIds(graphic+box,prefix);
   return '<svg width="150" height="150" viewBox="0 0 300 300" preserveAspectRatio="xMidYMid meet">'+graphic+'</svg>';
@@ -6855,7 +6884,24 @@ const HASSStudioReadoutResolver=(()=>{
           else{value=converted;unit=target;}
         }
       }
-      return {...observed,name,value,unit,comparisonValue:observed.kind==='number'?observed.value:null,
+      // History follows configured HA binding, not active value provenance.
+      let historyEntity='';
+      if(node&&s.kind==='entity')historyEntity=ha.entityId(s.entity_id);
+      else if(node&&s.kind==='parameter'){
+        const data=nativeData(node),c=data?.c;
+        if(node.type==='inverter'){
+          if(Object.hasOwn(HASSStudioDeviceParameters.inverter.core,s.key))
+            historyEntity=ha.entityId(c?.entities?.[s.key]);
+          else{
+            const m=/^mppt\.([1-9][0-9]*)\.(voltage|current|power)$/.exec(s.key);
+            if(m)historyEntity=ha.entityId(c?.inputs?.[Number(m[1])-1]?.entities?.[m[2]]);
+          }
+        }else if(node.type==='ev_charger'&&Object.hasOwn(c?.entities||{},s.key)){
+          const phase=/^(voltage|current)_l([123])$/.exec(s.key);
+          if(!phase||Number(phase[2])<=c.phases)historyEntity=ha.entityId(c.entities[s.key]);
+        }
+      }
+      return {...observed,...(historyEntity?{historyEntity}:{}),name,value,unit,comparisonValue:observed.kind==='number'?observed.value:null,
         comparisonUnit:observed.kind==='number'?observed.unit:null,displayUnit:target===''&&observed.kind==='number'?'':unit,
         decimals:config.format.decimals,issues};
     };
@@ -7036,9 +7082,11 @@ const HASSStudioReadoutRenderer=(()=>{
   const renderOne=(node,raw,effective,reading,rule,language,editable,selected)=>{
     const {style:s,position:p}=effective;
     const plan=describe(effective,reading,language),anchor=plan.anchor;
+    const history=!editable&&HASSStudioHA.entityId(reading.historyEntity);
+    const action=kind=>kind==='value'&&history?' data-more="'+esc(history)+'" pointer-events="all" cursor="pointer"':'';
     const attrs=(kind)=>' font-size="'+s[kind+'_size']+'" font-weight="'+s[kind+'_weight']+
       '" font-style="'+(s[kind+'_italic']?'italic':'normal')+'" fill="'+
-      (kind==='value'&&rule.color!=='auto'?rule.color:displayColor(s[kind+'_color']))+'"';
+      (kind==='value'&&rule.color!=='auto'?rule.color:displayColor(s[kind+'_color']))+'"'+action(kind);
     let markup;
     if(plan.beside){
       markup='<text x="0" y="0" text-anchor="'+anchor+'"><tspan class="ss-readout-name"'+attrs('name')+'>'+
@@ -7094,7 +7142,7 @@ const HASSStudioReadoutRenderer=(()=>{
       const rule=state.resolve(node.id,raw,reading,'',effective.rules);
       markup.push(renderOne(node,raw,effective,reading,rule,language,editable,selected));
     }
-    // Viewer remains passive. Only editor hit rectangles override inherited pointer-events.
+    // Only linked values and editor hit rectangles override inherited pointer-events.
     return markup.length?'<g class="ss-readout-layer" pointer-events="none">'+markup.join('')+'</g>':'';
   };
   return Object.freeze({render,createState,formatValue,describe,suggestPosition});
@@ -7698,7 +7746,6 @@ const HASSStudioCanvas = (() => {
       const active=selected?.type==='node'&&selected.id===node.id;
       const reading=valueOf(hass,node.entity);
       const name=esc(node.label||L[node.type]||node.type);
-      const ent=node.entity?' data-more="'+esc(node.entity)+'"':'';
       const solidBoiler=node.type==='boiler'&&node.variant==='solid_fuel';
       const modernPellet=node.type==='boiler'&&node.variant==='pellet_modern';
       const modernHP=node.type==='boiler'&&node.variant==='heatpump_modern';
@@ -7713,13 +7760,19 @@ const HASSStudioCanvas = (() => {
       const radiator=node.type==='radiator',manifold=node.type==='manifold';
       const tallBoiler=node.type==='boiler'&&(node.visual==='warmwasser'||solidBoiler||modernPellet);
       const universal=config?.editor_version===1&&config?.layout_mode==='custom';
+      const history=universal&&!editable;
+      // A multi-metric device must not inherit a different sensor from its outer group.
+      const independent=history&&(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernElectric||modernGas||(node.type==='tank'&&node.variant==='modular'));
+      const primary=history?HASSStudioHA.entityId(node.entity):node.entity;
+      const ent=primary&&!independent?' data-more="'+esc(primary)+'"':'';
+      const generic=independent&&primary?' data-more="'+esc(primary)+'"':'';
       const outline=HASSStudioDeviceGeometry.outline(node,universal);
       const panels={
         solid_fuel:['displayGroup',549,369],pellet_modern:['displayPanel',322,315],
         heatpump_modern:['displayBlock',986,371],gas_modern:['displayFrame',574,1097],
         electric_modern:['controlPanelGroup',560,946],fireplace_modern:['displayGroup',634,332]
       };
-      const visual=(building?HASSStudioBuilding.render(node,hass):distributionBoard?HASSStudioDistributionBoard.render(node,hass):evCharger?HASSStudioEVCharger.render(node,hass,universal):inverter?HASSStudioInverterRenderer.render(node,hass,universal,energyFlow.balance.inverterPower?.get(node.id),language):energyStorage?HASSStudioEnergyStorageRenderer.render(node,hass):radiator?HASSStudioRadiator.render(node,hass):manifold?HASSStudioManifold.render(node,hass):powerGrid?HASSStudioPowerGrid.render(node,hass):node.type==='tank'&&node.variant==='modular'?HASSStudioTank.render(node,hass):node.type==='boiler'&&node.variant==='solid_fuel'?HASSStudioSolidFuel.render(node,hass):modernPellet?HASSStudioPellet.render(node,hass):modernHP?HASSStudioHeatPump.render(node,hass):modernGas?HASSStudioGasBoiler.render(node,hass):modernElectric?HASSStudioElectricBoiler.render(node,hass):modernFireplace?HASSStudioFireplace.render(node,hass):node.visual==='warmwasser'?HASSStudioGraphics.render(node,hass,graphicsState):variantShape(node));
+      const visual=(building?HASSStudioBuilding.render(node,hass,history):distributionBoard?HASSStudioDistributionBoard.render(node,hass):evCharger?HASSStudioEVCharger.render(node,hass,universal,history):inverter?HASSStudioInverterRenderer.render(node,hass,universal,energyFlow.balance.inverterPower?.get(node.id),language,history):energyStorage?HASSStudioEnergyStorageRenderer.render(node,hass,history):radiator?HASSStudioRadiator.render(node,hass,history):manifold?HASSStudioManifold.render(node,hass,history):powerGrid?HASSStudioPowerGrid.render(node,hass,history):node.type==='tank'&&node.variant==='modular'?HASSStudioTank.render(node,hass,history):node.type==='boiler'&&node.variant==='solid_fuel'?HASSStudioSolidFuel.render(node,hass):modernPellet?HASSStudioPellet.render(node,hass,history):modernHP?HASSStudioHeatPump.render(node,hass,history):modernGas?HASSStudioGasBoiler.render(node,hass,history):modernElectric?HASSStudioElectricBoiler.render(node,hass,history):modernFireplace?HASSStudioFireplace.render(node,hass):node.visual==='warmwasser'?HASSStudioGraphics.render(node,hass,graphicsState):variantShape(node));
       const panel=panels[node.variant];
       const displayMarkup=(panel?HASSStudioReadoutScale.namedGroup(visual,panel[0],panel[1],panel[2],node.readout_scale):visual)+
         (['pump','valve'].includes(node.type)?equipmentOverlay(node,hass):'');
@@ -7727,7 +7780,7 @@ const HASSStudioCanvas = (() => {
         displayMarkup+
         (editable&&active?'<rect class="ss-selection" x="'+outline.x+'" y="'+outline.y+'" width="'+outline.width+'" height="'+outline.height+'" rx="8" fill="none" stroke="#52bfff" stroke-dasharray="5 4" stroke-width="1.6" pointer-events="none"/>':'')+
         '<g transform="translate('+(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernGas||modernElectric||modernFireplace?outline.centerX:60)+' '+outline.labelY+') scale('+(1/node.scale)+')"><text text-anchor="middle" fill="var(--primary-text-color,#e5eef5)" font-size="12">'+name+'</text></g>'+
-        (reading&&!tallBoiler?'<g transform="translate(60 '+outline.readingY+') scale('+(1/node.scale)+')"><text text-anchor="middle" font-size="11" fill="#7ed3ef">'+esc(reading)+'</text></g>':'')+
+        ((reading||history&&primary)&&!tallBoiler?'<g transform="translate(60 '+outline.readingY+') scale('+(1/node.scale)+')"><text'+generic+' text-anchor="middle" font-size="11" fill="#7ed3ef">'+esc(reading||'—')+'</text></g>':'')+
         '</g>';
     }).join('');
     const readouts=HASSStudioReadoutRenderer.render(config,renderContext,language,graphicsState,editable,selected);
@@ -10902,6 +10955,7 @@ const HASSStudioViewerRenderer=(()=>{
       '.ss-card-viewport svg{display:block;flex:1 1 auto;min-height:0;width:100%;height:100%;max-width:none;max-height:none;touch-action:none}' +
       '.ss-card-viewport:fullscreen{width:100vw;height:100vh;aspect-ratio:auto;background:#17222d;touch-action:none}' +
       '.ss-card-viewport:fullscreen svg{touch-action:none}' +
+      (config?.editor_version===1&&config?.layout_mode==='custom'?'.ss-card-viewport [data-more]:not([data-more=""]){cursor:pointer;pointer-events:all}':'') +
       HASSStudioEnergyDiagnostics.styles +
       '.ss-card-header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:nowrap;padding:8px 12px;background:var(--card-background-color,#1c1c1c)}' +
       '.ss-card-header .ss-card-title{font-size:16px;font-weight:600;color:var(--primary-text-color);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}' +
@@ -11066,6 +11120,15 @@ const HASSStudioTestViewer = (() => {
   // Card viewer: fit entire scheme at every responsive width, only zoom after explicit interaction.
   const nativeRender=WarmwasserSchemaCard.prototype._render;
   const nativeUpdate=WarmwasserSchemaCard.prototype._update;
+  const nativeClick=WarmwasserSchemaCard.prototype._click;
+  WarmwasserSchemaCard.prototype._click=function(event){
+    if(!HASSStudioConfigPolicy.usesVersionedViewer(this._cfg))return nativeClick.call(this,event);
+    const el=event.composedPath().find(n=>n?.dataset&&(n.dataset.act||n.dataset.more));
+    if(!el||!this._hass)return;
+    // Versioned custom diagrams are history-only; never forward actuator commands.
+    if(el.dataset.act||!HASSStudioHA.entityId(el.dataset.more))return;
+    return nativeClick.call(this,event);
+  };
   const nativeCardConnected=WarmwasserSchemaCard.prototype.connectedCallback;
   const nativeCardDisconnected=WarmwasserSchemaCard.prototype.disconnectedCallback;
   const disposeCard=function(){
@@ -11261,8 +11324,10 @@ const HASSStudioTestViewer = (() => {
       this._rootClick = event => {
         // The test card stays read-only, even if an imported layout contains
         // an actuator data-act attribute.
-        const el = event.composedPath().find(node => node?.dataset?.more);
+        const versioned=HASSStudioConfigPolicy.usesVersionedViewer(this._cfg);
+        const el = event.composedPath().find(node => node?.dataset&&(node.dataset.more||(versioned&&node.dataset.act)));
         if (!el || !this._hass) return;
+        if(versioned&&(el.dataset.act||!HASSStudioHA.entityId(el.dataset.more)))return;
         event.stopPropagation();
         const more = new Event('hass-more-info',{ bubbles:true, composed:true });
         more.detail = { entityId:el.dataset.more };

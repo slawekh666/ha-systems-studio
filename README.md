@@ -36,12 +36,37 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.102-dev**.
+Installed development build: **0.4.103-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 5bb506404176b54d6b6deae23e29af2295b8f33e -->
+<!-- HASS-STUDIO-SOURCE: 0c10eba1558cf8084caeea67684c2713c7027d0b -->
+
+### 0.4.103-dev — od 0.4.102-dev
+
+**Nowe funkcje**
+- finish legacy panel history bindings and add native history regression gate
+- heating history targets and isolate multi-metric SVG clicks
+- bind storage EV building grid radiator and manifold readings to HA history
+- native HA history for universal readouts and inverter MPPT metrics
+
+**Poprawki**
+- align heating history targets with displayed metrics and isolate nested actions
+
+**Dokumentacja, testy i narzędzia**
+- load actual history policy dependencies in isolated stage12 runtime
+- require history context for gas and modular tank renderers
+- exercise actual history click handlers and guard versioned entity actions
+- recognize isolated primary history bindings in canvas smoke test
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić falownik: encje HA, TEST 0/puste, MPPT oraz odczyty SVG.
+- Porównać bilans AC/DC oraz kierunki przepływów z poprzednią wersją.
+
+---
 
 ### 0.4.102-dev — od 0.4.101-dev
 
