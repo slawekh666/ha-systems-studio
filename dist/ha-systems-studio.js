@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.112-dev';
+const VERSION = '0.4.113-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.112-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.113-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -6762,6 +6762,43 @@ const HASSStudioReadoutRules=(()=>{
     return {...base,status:'alarm',color:selected.color,alarm,
       active:{alarmId:id,pointIndex:scale.mode==='step'?Number(id.slice(5)):null}};
   };
+
+  // 18A.16.6C — one alarm per readout, scoped to an explicit interval.
+  const intervalAlarmBounds=r=>({
+    low:r.alarm.trigger==='above'?r.alarm.threshold:r.from,
+    high:r.alarm.trigger==='below'?r.alarm.threshold:r.to
+  });
+  const evaluateIntervalAlarm=(config,reading,previous=null,source=null,language='pl')=>{
+    const base=evaluateIntervals(config,reading);
+    const inactive={...base,alarm:null,active:null};
+    if(base.status!=='normal'||!finite(base.comparisonValue))return inactive;
+    const v=base.comparisonValue,list=config[config.mode];
+    // Entry is restricted to the currently selected range, including
+    // deterministic ownership of a shared endpoint.
+    const entered=base.intervalIndex===null?null:list[base.intervalIndex];
+    let selected=null;
+    if(entered?.alarm.enabled){
+      const {low,high}=intervalAlarmBounds(entered);
+      if(v>=low&&v<=high)selected=entered;
+    }
+    // A real entry wins over a retained alarm, even across adjacent ranges.
+    // Hysteresis extends only the previous alarm; it never creates an alarm
+    // in a gap or beyond the range from a fresh reading.
+    if(!selected&&previous?.mode===config.mode&&typeof previous.intervalId==='string'){
+      const prior=list.find(r=>r.id===previous.intervalId);
+      if(prior?.alarm.enabled&&prior.alarm.hysteresis>0){
+        const {low,high}=intervalAlarmBounds(prior),h=prior.alarm.hysteresis;
+        if(v>=low-h&&v<=high+h)selected=prior;
+      }
+    }
+    if(!selected)return inactive;
+    const a=selected.alarm,direction=a.trigger==='above'?'upper':a.trigger==='below'?'lower':'range';
+    const alarm={id:selected.id,direction,message:alarmMessage(a,direction,source,reading,language),
+      color:a.color,appearance:{...a.appearance,color:a.appearance.color==='auto'?a.color:a.appearance.color}};
+    // Keep base.intervalId as the actual color range, not the retained alarm.
+    return {...base,status:'alarm',color:a.color,alarm,active:{mode:config.mode,intervalId:selected.id}};
+  };
+
   const neutral=(status,issues=[],reason=null)=>({status,color:'auto',comparisonValue:null,
     comparisonUnit:null,issues:[...issues],reason,active:null});
   const evaluate=(rules,reading,previous=null)=>{
@@ -6850,10 +6887,29 @@ const HASSStudioReadoutRules=(()=>{
       owners.get(ownerId).set(id,{signature:signature??scaleSignature(),active:{...result.active}});
       return result;
     };
+    // Reuse the same per-card owner/readout map; distinct signature prevents
+    // hysteresis from leaking across legacy/scale/interval evaluators.
+    const resolveIntervals=(ownerId,raw,reading,effective,language='pl',bindingToken='')=>{
+      const config=effective.value_colors,id=raw.id;
+      if(!config?.present||!config.valid||config.mode==='fixed'||!config[config.mode].length){
+        remove(ownerId,id);return evaluateIntervalAlarm(config,reading,null,effective.source,language);
+      }
+      const old=owners.get(ownerId)?.get(id);
+      // The bounded normalized model excludes opaque extensions. Include the
+      // source, test policy, provenance, physical unit and native binding.
+      const intervalSignature=()=>JSON.stringify(['intervals',effective.source,effective.test,config,
+        reading?.source??null,reading?.comparisonUnit??null,reading?.historyEntity??null,bindingToken]);
+      const signature=old?intervalSignature():null;
+      const result=evaluateIntervalAlarm(config,reading,old&&old.signature===signature?old.active:null,effective.source,language);
+      if(!result.active){remove(ownerId,id);return result;}
+      if(!owners.has(ownerId))owners.set(ownerId,new Map());
+      owners.get(ownerId).set(id,{signature:signature??intervalSignature(),active:{...result.active}});
+      return result;
+    };
     const size=()=>[...owners.values()].reduce((s,m)=>s+m.size,0);
-    return Object.freeze({resolve,resolveVisual,retain,remove,clear,size});
+    return Object.freeze({resolve,resolveVisual,resolveIntervals,retain,remove,clear,size});
   };
-  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm,intervalDefaults,normalizeIntervals,intervalUnit,evaluateIntervals});
+  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm,intervalDefaults,normalizeIntervals,intervalUnit,evaluateIntervals,evaluateIntervalAlarm});
 })();
 
 
