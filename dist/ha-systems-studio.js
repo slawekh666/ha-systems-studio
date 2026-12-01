@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.103-dev';
+const VERSION = '0.4.110-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.103-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.110-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -993,7 +993,11 @@ const HASSStudioHA = (() => {
     if (typeof value !== 'string' && typeof value !== 'number') return null;
     const text = String(value).trim();
     if (!text || !Number.isFinite(Number(text))) return null;
-    return { value: Number(text), unit: String(item.attributes?.unit_of_measurement ?? '').trim() };
+    const unit = item.attributes?.unit_of_measurement;
+    // HA units are strings. Keep historical scalar coercion, but never
+    // invoke object coercion hooks or turn malformed structured units into measurements.
+    if (unit != null && !['string','number','boolean'].includes(typeof unit)) return null;
+    return { value: Number(text), unit: String(unit ?? '').trim() };
   };
   const reading = (h, id) => readingFromState(entity(h,id));
   const temperature = (h, id) => {
@@ -6414,6 +6418,218 @@ const HASSStudioReadoutRules=(()=>{
       issues.push(!own(source,'unit')?'rules.unit':'rules.thresholds');
     return {enabled,unit,hysteresis,normal_color,warning,alarm,issues,valid:issues.length===0};
   };
+
+  // 18A.16.1 — optional scale contract; no runtime behavior until later stages.
+  // Existing rules and style remain authoritative for legacy configurations.
+  const scaleAlarmDefaults=Object.freeze({enabled:false,color:'#ef4444',message_mode:'default',message:''});
+  const edgeAlarmDefaults=Object.freeze({...scaleAlarmDefaults,threshold:null});
+  const alarmAppearanceDefaults=Object.freeze({color:'auto',font_size:12,weight:'bold',position:'below',icon:true,blink:false});
+  const scaleDefaults=Object.freeze({
+    enabled:false,mode:'auto',unit:'',fixed_color:'#e5eef5',points:Object.freeze([]),
+    hysteresis:0,lower_alarm:edgeAlarmDefaults,upper_alarm:edgeAlarmDefaults,
+    alarm_appearance:alarmAppearanceDefaults,issues:Object.freeze([]),valid:true
+  });
+  const normalizeScale=raw=>{
+    if(raw===undefined)return scaleDefaults;
+    const issues=[];
+    const issue=path=>issues.push(path);
+    const object=v=>record(v)&&!(Symbol.toStringTag in v)&&Object.prototype.toString.call(v)==='[object Object]';
+    const hex=v=>typeof v==='string'&&/^#[0-9a-f]{6}$/i.test(v);
+    const bool=v=>typeof v==='boolean';
+    const choice=(...values)=>v=>values.includes(v);
+    const text=max=>v=>typeof v==='string'&&v.length<=max;
+    // Read only own saved data. Never coerce an imported threshold/color or invoke a getter.
+    const field=(obj,k,fallback,valid,path,required=false)=>{
+      const d=Object.getOwnPropertyDescriptor(obj,k);
+      if(!d){if(required)issue(path);return fallback;}
+      if(d.enumerable&&own(d,'value')&&valid(d.value))return d.value;
+      issue(path);return fallback;
+    };
+    const isObject=object(raw),source=isObject?raw:{};
+    if(!isObject)issue('color_scale');
+    const get=(k,fallback,valid,required=false)=>field(source,k,fallback,valid,'color_scale.'+k,required);
+    const enabled=get('enabled',false,bool);
+    const mode=get('mode','auto',choice('auto','fixed','step','smooth'),enabled);
+    const scaled=mode==='step'||mode==='smooth';
+    const unit=get('unit','',v=>text(32)(v)&&v===v.trim()&&v!=='auto',enabled&&scaled);
+    const fixed_color=get('fixed_color',scaleDefaults.fixed_color,hex);
+    const hysteresis=get('hysteresis',0,v=>finite(v)&&v>=0);
+    const alarm=(obj,path,edge=false)=>{
+      const d=edge?edgeAlarmDefaults:scaleAlarmDefaults;
+      const active=field(obj,'enabled',false,bool,path+'.enabled');
+      const result={enabled:active,color:field(obj,'color',d.color,hex,path+'.color'),
+        message_mode:field(obj,'message_mode',d.message_mode,choice('default','auto','custom'),path+'.message_mode'),
+        message:field(obj,'message','',text(256),path+'.message')};
+      if(edge)result.threshold=field(obj,'threshold',null,v=>v===null||finite(v),path+'.threshold');
+      if(edge&&active&&result.threshold===null)issue(path+'.threshold');
+      return result;
+    };
+    const points=[];
+    const list=get('points',[],Array.isArray,enabled&&scaled);
+    if(list.length>10||list.length<2&&(enabled&&scaled||list.length>0))issue('color_scale.points.count');
+    else for(let i=0;i<list.length;i++){
+      const path='color_scale.points['+i+']';
+      const obj=field(list,i,{},object,path,true);
+      const value=field(obj,'value',null,finite,path+'.value',true);
+      const c=field(obj,'color','#e5eef5',hex,path+'.color',true);
+      const a=alarm(field(obj,'alarm',{},object,path+'.alarm'),path+'.alarm');
+      points.push({value,color:c,alarm:a});
+      if(i&&value!==null&&points[i-1].value!==null&&!(value>points[i-1].value))issue(path+'.order');
+    }
+    const lower_alarm=alarm(get('lower_alarm',{},object),'color_scale.lower_alarm',true);
+    const upper_alarm=alarm(get('upper_alarm',{},object),'color_scale.upper_alarm',true);
+    if(mode==='smooth'){
+      const low=lower_alarm.enabled?lower_alarm.threshold:null,high=upper_alarm.enabled?upper_alarm.threshold:null;
+      if(low!==null&&!finite(low+hysteresis))issue('color_scale.lower_alarm.hysteresis');
+      if(high!==null&&!finite(high-hysteresis))issue('color_scale.upper_alarm.hysteresis');
+      if(low!==null&&high!==null&&!(low+hysteresis<high-hysteresis))issue('color_scale.alarm_range');
+      // Interpolation must not subtract opposite extreme finite doubles into Infinity.
+      for(let i=1;i<points.length;i++)if(points[i].value!==null&&points[i-1].value!==null&&
+        !finite(points[i].value-points[i-1].value))issue('color_scale.points['+i+'].span');
+    }
+    if(mode==='step')for(let i=0;i<points.length;i++)if(points[i].alarm.enabled){
+      const low=i?points[i].value:null,high=i+1<points.length?points[i+1].value:null;
+      if(low!==null&&!finite(low-hysteresis)||high!==null&&!finite(high+hysteresis))
+        issue('color_scale.points['+i+'].alarm.hysteresis');
+    }
+    const ap=get('alarm_appearance',{},object),d=alarmAppearanceDefaults;
+    const appearance=(k,valid)=>field(ap,k,d[k],valid,'color_scale.alarm_appearance.'+k);
+    const alarm_appearance={color:appearance('color',v=>v==='auto'||hex(v)),
+      font_size:appearance('font_size',v=>finite(v)&&v>=6&&v<=120),
+      weight:appearance('weight',choice('normal','bold')),
+      position:appearance('position',choice('above','below','left','right')),
+      icon:appearance('icon',bool),blink:appearance('blink',bool)};
+    return {enabled,mode,unit,fixed_color,points,hysteresis,lower_alarm,upper_alarm,
+      alarm_appearance,issues:[...new Set(issues)],valid:issues.length===0};
+  };
+
+  // 18A.16.2 — pure color evaluation over the validated effective scale.
+  // Use original comparison value/unit, never display rounding or relabeling.
+  // No alarm evaluation, history state, or renderer changes in this stage.
+  const scaleResult=(status,color='auto',reason=null,issues=[],comparisonValue=null,comparisonUnit=null,pointIndex=null)=>
+    ({status,color,reason,issues:[...issues],comparisonValue,comparisonUnit,pointIndex});
+  const interpolateColor=(a,b,t)=>{
+    if(t<=0)return a;
+    if(t>=1)return b;
+    let out='#';
+    for(let i=1;i<=5;i+=2){
+      const start=parseInt(a.slice(i,i+2),16),end=parseInt(b.slice(i,i+2),16);
+      out+=Math.round(start+(end-start)*t).toString(16).padStart(2,'0');
+    }
+    return out;
+  };
+  const evaluateScale=(scale,reading)=>{
+    if(!scale||scale.enabled!==true)return scaleResult('disabled','auto',null,scale?.issues||[]);
+    if(scale.valid!==true)return scaleResult('invalid','auto','invalid_color_scale',scale.issues||[]);
+    // Auto/fixed are appearance modes, also applicable to text or a missing-value dash.
+    if(scale.mode==='auto')return scaleResult('normal');
+    if(scale.mode==='fixed')return scaleResult('normal',scale.fixed_color);
+    if(reading?.known!==true||reading.kind!=='number')
+      return scaleResult('unknown','auto','non_numeric_or_missing');
+    const value=reading.comparisonValue,unit=reading.comparisonUnit;
+    if(!finite(value)||typeof unit!=='string')
+      return scaleResult('unknown','auto','missing_comparison_value');
+    const v=ha.convertUnit(value,unit,scale.unit);
+    if(!finite(v))return scaleResult('unknown','auto','incompatible_comparison_unit',['color_scale.unit']);
+    const points=scale.points;
+    // At most ten strictly increasing anchors. First/last colors extend
+    // outside the domain; exact threshold equality belongs to the new band.
+    let index=0;
+    while(index+1<points.length&&v>=points[index+1].value)index++;
+    const a=points[index],b=points[index+1];
+    let c=a.color;
+    if(scale.mode==='smooth'&&b&&v>a.value)
+      c=interpolateColor(a.color,b.color,(v-a.value)/(b.value-a.value));
+    return scaleResult('normal',c,null,[],v,scale.unit,index);
+  };
+
+  // 18A.16.3 — alarm semantics, independent from SVG and HA service calls.
+  // Never infer an equipment failure or a cause from a threshold alone.
+  const alarmLabels=Object.freeze({
+    temperature:['Niska temperatura','Wysoka temperatura','Temperatura w przedziale alarmowym','Low temperature','High temperature','Temperature in alarm range'],
+    voltage:['Niskie napięcie','Wysokie napięcie','Napięcie w przedziale alarmowym','Low voltage','High voltage','Voltage in alarm range'],
+    current:['Niski prąd','Wysoki prąd','Prąd w przedziale alarmowym','Low current','High current','Current in alarm range'],
+    power:['Niska moc','Wysoka moc','Moc w przedziale alarmowym','Low power','High power','Power in alarm range'],
+    pressure:['Niskie ciśnienie','Wysokie ciśnienie','Ciśnienie w przedziale alarmowym','Low pressure','High pressure','Pressure in alarm range'],
+    battery:['Niski poziom naładowania','Wysoki poziom naładowania','Naładowanie w przedziale alarmowym','Low charge level','High charge level','Charge level in alarm range'],
+    volume_flow_rate:['Niski przepływ','Wysoki przepływ','Przepływ w przedziale alarmowym','Low flow','High flow','Flow in alarm range'],
+    humidity:['Niska wilgotność','Wysoka wilgotność','Wilgotność w przedziale alarmowym','Low humidity','High humidity','Humidity in alarm range'],
+    frequency:['Niska częstotliwość','Wysoka częstotliwość','Częstotliwość w przedziale alarmowym','Low frequency','High frequency','Frequency in alarm range']
+  });
+  const unitKind=unit=>{
+    for(const [kind,units] of [
+      ['temperature',['°C','C','°F','F','K']],['voltage',['mV','V','kV']],
+      ['current',['mA','A','kA']],['power',['W','kW','MW']],
+      ['pressure',['Pa','hPa','kPa','MPa','bar','mbar','psi']],
+      ['volume_flow_rate',['L/min','l/min','L/h','l/h','m³/h','m³/s']],
+      ['frequency',['Hz','kHz','MHz']]
+    ])if(units.includes(unit))return kind;
+    return null;
+  };
+  const parameterKind=source=>{
+    if(source?.kind!=='parameter')return null;
+    const k=source.key;
+    if(k==='temperature')return 'temperature';
+    if(k==='ac_power'||k==='power'||/^mppt\.[1-9][0-9]*\.power$/.test(k))return 'power';
+    if(k==='vehicle_soc')return 'battery';
+    if(/^voltage_l[123]$|^mppt\.[1-9][0-9]*\.voltage$/.test(k))return 'voltage';
+    if(/^current_l[123]$|^mppt\.[1-9][0-9]*\.current$/.test(k))return 'current';
+    return null;
+  };
+  const alarmKind=(source,reading)=>{
+    const fromUnit=unitKind(reading?.comparisonUnit);
+    const fromParameter=parameterKind(source);
+    // A configured entity class is only forwarded for measured direct data.
+    const cls=source?.kind==='entity'&&reading?.source==='measured'?reading.alarmDeviceClass:null;
+    const fromClass=typeof cls==='string'&&own(alarmLabels,cls)?cls:null;
+    const semantic=fromParameter||fromClass;
+    if(semantic&&fromUnit&&semantic!==fromUnit)return null;
+    return semantic||fromUnit;
+  };
+  const alarmMessage=(alarm,direction,source,reading,language)=>{
+    if(alarm.message_mode==='custom')return alarm.message.trim()?'ALARM — '+alarm.message.trim():'ALARM';
+    if(alarm.message_mode!=='auto')return 'ALARM';
+    const kind=alarmKind(source,reading);
+    if(!kind)return 'ALARM';
+    const index=direction==='lower'?0:direction==='upper'?1:2;
+    return 'ALARM — '+alarmLabels[kind][index+(language==='pl'?0:3)];
+  };
+  const evaluateScaleAlarm=(scale,reading,previous=null,source=null,language='pl')=>{
+    const base=evaluateScale(scale,reading);
+    const inactive={...base,alarm:null,active:null};
+    if(base.status!=='normal'||!finite(base.comparisonValue))return inactive;
+    const v=base.comparisonValue,h=scale.hysteresis;
+    let selected=null,id=null,direction=null;
+    if(scale.mode==='step'){
+      const i=base.pointIndex,points=scale.points;
+      // A currently entered alarm band always wins over a retained one.
+      let j=points[i].alarm.enabled?i:null;
+      const prior=previous?.pointIndex;
+      if(j===null&&h>0&&Number.isInteger(prior)&&prior>=0&&prior<points.length&&points[prior].alarm.enabled){
+        const low=prior===0?null:points[prior].value;
+        const high=prior+1===points.length?null:points[prior+1].value;
+        if((low===null||v>=low-h)&&(high===null||v<=high+h))j=prior;
+      }
+      if(j!==null){
+        selected=points[j].alarm;id='step:'+j;
+        direction=j===0?'lower':j===points.length-1?'upper':'range';
+      }
+    }else if(scale.mode==='smooth'){
+      const low=scale.lower_alarm,high=scale.upper_alarm;
+      // Inclusive entry and inclusive hold; release strictly beyond margin.
+      if(low.enabled&&v<=low.threshold)direction='lower';
+      else if(high.enabled&&v>=high.threshold)direction='upper';
+      else if(h>0&&previous?.alarmId==='lower'&&low.enabled&&v<=low.threshold+h)direction='lower';
+      else if(h>0&&previous?.alarmId==='upper'&&high.enabled&&v>=high.threshold-h)direction='upper';
+      if(direction){id=direction;selected=direction==='lower'?low:high;}
+    }
+    if(!selected)return inactive;
+    const appearance=scale.alarm_appearance;
+    const alarm={id,direction,message:alarmMessage(selected,direction,source,reading,language),
+      color:selected.color,appearance:{...appearance,color:appearance.color==='auto'?selected.color:appearance.color}};
+    return {...base,status:'alarm',color:selected.color,alarm,
+      active:{alarmId:id,pointIndex:scale.mode==='step'?Number(id.slice(5)):null}};
+  };
   const neutral=(status,issues=[],reason=null)=>({status,color:'auto',comparisonValue:null,
     comparisonUnit:null,issues:[...issues],reason,active:null});
   const evaluate=(rules,reading,previous=null)=>{
@@ -6477,10 +6693,35 @@ const HASSStudioReadoutRules=(()=>{
       owners.get(ownerId).set(id,{signature,active:{...result.active}});
       return result;
     };
+    // One instance-local store for legacy and new visual rules. The explicit
+    // mode tag prevents stale state crossing the compatibility boundary.
+    const resolveVisual=(ownerId,raw,reading,effective,language='pl',bindingToken='')=>{
+      const scale=effective.color_scale,id=raw.id;
+      if(scale?.enabled!==true||scale.valid!==true){
+        const legacy=resolve(ownerId,raw,reading,bindingToken,effective.rules);
+        // Invalid enabled scales never suppress an existing legacy alarm.
+        return scale?.enabled===true?{...legacy,scaleStatus:'invalid',
+          issues:[...new Set([...legacy.issues,...scale.issues])]}:legacy;
+      }
+      if(scale.mode==='auto'||scale.mode==='fixed'){
+        remove(ownerId,id);return evaluateScaleAlarm(scale,reading,null,effective.source,language);
+      }
+      // Serialize bounded effective config only when hysteresis state is
+      // actually consulted or retained. Normal readings allocate no signature.
+      const old=owners.get(ownerId)?.get(id);
+      const scaleSignature=()=>JSON.stringify(['scale',effective.source,effective.test,scale,
+        reading?.source??null,reading?.comparisonUnit??null,reading?.historyEntity??null,bindingToken]);
+      const signature=old?scaleSignature():null;
+      const result=evaluateScaleAlarm(scale,reading,old&&old.signature===signature?old.active:null,effective.source,language);
+      if(!result.active){remove(ownerId,id);return result;}
+      if(!owners.has(ownerId))owners.set(ownerId,new Map());
+      owners.get(ownerId).set(id,{signature:signature??scaleSignature(),active:{...result.active}});
+      return result;
+    };
     const size=()=>[...owners.values()].reduce((s,m)=>s+m.size,0);
-    return Object.freeze({resolve,retain,remove,clear,size});
+    return Object.freeze({resolve,resolveVisual,retain,remove,clear,size});
   };
-  return Object.freeze({defaults,normalize,evaluate,createState});
+  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm});
 })();
 
 
@@ -6495,7 +6736,7 @@ const HASSStudioReadoutModel=(()=>{
     return !!descriptor?.enumerable&&own(descriptor,'value');
   };
   const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v)&&
-    Object.prototype.toString.call(v)==='[object Object]';
+    !(Symbol.toStringTag in v)&&Object.prototype.toString.call(v)==='[object Object]';
   const idValid=v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v);
   const keyValid=v=>typeof v==='string'&&/^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$/.test(v);
   const defaults=Object.freeze({
@@ -6505,7 +6746,8 @@ const HASSStudioReadoutModel=(()=>{
       name_weight:'normal',value_weight:'bold',name_italic:false,value_italic:false,
       align:'left',name_placement:'above'}),
     test:Object.freeze({enabled:false,value:null,unit:'auto'}),
-    rules:Object.freeze({enabled:false})
+    rules:Object.freeze({enabled:false}),
+    color_scale:HASSStudioReadoutRules.scaleDefaults
   });
   const fail=(path,message)=>{throw new TypeError(path+': '+message);};
   // Clone JSON-compatible config without invoking serialization hooks, dropping
@@ -6643,12 +6885,16 @@ const HASSStudioReadoutModel=(()=>{
     }
     const rules=HASSStudioReadoutRules.normalize(raw.rules);
     issues.push(...rules.issues);
+    const scaleField=Object.getOwnPropertyDescriptor(raw,'color_scale');
+    const color_scale=HASSStudioReadoutRules.normalizeScale(!scaleField?undefined:
+      scaleField.enumerable&&own(scaleField,'value')?scaleField.value:null);
+    issues.push(...color_scale.issues);
     const source=raw.source.kind==='entity'?{kind:'entity',entity_id:raw.source.entity_id}:
       {kind:raw.source.kind,key:raw.source.key};
     if(source.kind==='calculated')for(const k of ['network_id','port_id'])
       if(own(raw.source,k))source[k]=raw.source[k];
     return {id:raw.id,source,visible:field(raw,'visible',true,bool,'readout'),
-      name:field(raw,'name','',text(128),'readout'),position:pos,format,style,test,rules,issues};
+      name:field(raw,'name','',text(128),'readout'),position:pos,format,style,test,rules,color_scale,issues};
   };
   const copyData=(value,path='configuration')=>copy(value,path);
   return Object.freeze({defaults,preserveList,allocateId,create,effective,copyData});
@@ -6751,7 +6997,14 @@ const HASSStudioReadoutResolver=(()=>{
         const item=ha.entity(hass,id),unit=unitOf(item);
         const name=typeof item?.attributes?.friendly_name==='string'&&item.attributes.friendly_name.trim()?
           item.attributes.friendly_name:id;
-        entities.set(id,typed(item?.state,unit,'measured',name,ha.readingFromState(item)));
+        const attribute=item?.attributes?.unit_of_measurement;
+        const malformed=attribute!=null&&!['string','number','boolean'].includes(typeof attribute);
+        const observed=malformed?missing(name,unit,'number','invalid_ha_unit'):
+          typed(item?.state,unit,'measured',name,ha.readingFromState(item));
+        const cls=item?.attributes?.device_class;
+        // Only a bounded string is forwarded, never an arbitrary HA attribute object.
+        entities.set(id,typeof cls==='string'&&cls.length<=64&&observed.known?
+          Object.freeze({...observed,alarmDeviceClass:cls}):observed);
       }
       return entities.get(id);
     };
@@ -6955,7 +7208,7 @@ const HASSStudioReadoutGeometry=(()=>{
     return {x,y,width:Math.max(...boxes.map(b=>b.x+b.width))-x,height:Math.max(...boxes.map(b=>b.y+b.height))-y};
   };
   const anchorOffset=(anchor,w)=>anchor==='middle'?-w/2:anchor==='end'?-w:0;
-  const localBounds=(s,plan,measure)=>{
+  const baseBounds=(s,plan,measure)=>{
     const metrics=plan.lines.map(l=>measured(l,s,measure));
     const total=metrics.reduce((sum,m)=>sum+m.width,0)+inlineGap;
     let offset=anchorOffset(plan.anchor,total);
@@ -6965,6 +7218,29 @@ const HASSStudioReadoutGeometry=(()=>{
       return {x:x-m.overhang,y:l.y-m.ascent,width:Math.max(1,m.width+2*m.overhang),height:m.ascent+m.descent};
     }));
   };
+  // An alarm is an independent text line outside the existing text block.
+  // Never move the original name/value baseline, even during activation.
+  const alarmLayout=(s,plan,measure,base=null)=>{
+    if(!plan.alarm)return null;
+    const {text,appearance:a}=plan.alarm,b=base??baseBounds(s,plan,measure);
+    const m=measured({kind:'alarm',text},{alarm_size:a.font_size,alarm_weight:a.weight,alarm_italic:false},measure);
+    let anchor=plan.anchor,x=0,y=0;
+    if(a.position==='above')y=b.y-inlineGap-m.descent;
+    else if(a.position==='below')y=b.y+b.height+inlineGap+m.ascent;
+    else{
+      anchor=a.position==='left'?'end':'start';
+      x=a.position==='left'?b.x-inlineGap-m.overhang:b.x+b.width+inlineGap+m.overhang;
+      y=0;
+    }
+    const bounds={x:x+anchorOffset(anchor,m.width)-m.overhang,y:y-m.ascent,
+      width:Math.max(1,m.width+2*m.overhang),height:m.ascent+m.descent};
+    return {text,appearance:a,x,y,anchor,bounds};
+  };
+  const layoutText=(s,plan,measure)=>{
+    const b=baseBounds(s,plan,measure),alarm=alarmLayout(s,plan,measure,b);
+    return {alarm,bounds:alarm?union([b,alarm.bounds]):b};
+  };
+  const localBounds=(s,plan,measure)=>layoutText(s,plan,measure).bounds;
   const worldBounds=(b,p)=>{
     const a=p.rotation*Math.PI/180,c=Math.cos(a),s=Math.sin(a);
     const points=[[b.x,b.y],[b.x+b.width,b.y],[b.x,b.y+b.height],[b.x+b.width,b.y+b.height]]
@@ -7005,7 +7281,7 @@ const HASSStudioReadoutGeometry=(()=>{
     }
     return (options.find(o=>o.fits)||options[0])?.pos||null;
   };
-  return Object.freeze({world,fromWorld,switchMode,transform,textPlan,localBounds,worldBounds,bounds,deviceBounds,overlaps,place});
+  return Object.freeze({world,fromWorld,switchMode,transform,textPlan,alarmLayout,layoutText,localBounds,worldBounds,bounds,deviceBounds,overlaps,place});
 })();
 if(typeof module!=='undefined'&&module.exports)module.exports=HASSStudioReadoutGeometry;
 
@@ -7073,20 +7349,34 @@ const HASSStudioReadoutRenderer=(()=>{
         if(configRef!==config){history.clear();configRef=config;}
         history.retain(nodes);
       },
-      resolve:history.resolve,remove:history.remove,size:history.size,
+      resolve:history.resolve,resolveVisual:history.resolveVisual,remove:history.remove,size:history.size,
       clear:()=>{history.clear();configRef=null;}
     });
   };
-  const describe=(effective,reading,language)=>geometry.textPlan(effective.style,
-    clean(reading.name,128),clean(formatValue(reading,language),320));
+  const describe=(effective,reading,language,rule=null)=>{
+    const plan=geometry.textPlan(effective.style,clean(reading.name,128),clean(formatValue(reading,language),320));
+    // Placement uses the same stateless evaluator; render supplies the actual
+    // retained alarm from the per-card store. No second solve or normalization.
+    const alarm=(rule??(effective.color_scale?.enabled?rules.evaluateScaleAlarm(
+      effective.color_scale,reading,null,effective.source,language):null))?.alarm;
+    if(alarm)plan.alarm={text:clean((alarm.appearance.icon?'⚠ ':'')+alarm.message,272),appearance:alarm.appearance};
+    return plan;
+  };
+  // Static CSS only, emitted once per layer when requested by an active alarm.
+  // Slow pulse, no full disappearance; OS reduced-motion disables it.
+  const alarmStyles='<style>@keyframes ss-readout-alarm-pulse{0%,100%{opacity:1}50%{opacity:.55}}'+
+    '.ss-readout-alarm-blink{animation:ss-readout-alarm-pulse 2s ease-in-out infinite}'+
+    '@media(prefers-reduced-motion:reduce){.ss-readout-alarm-blink{animation:none!important}}</style>';
   const renderOne=(node,raw,effective,reading,rule,language,editable,selected)=>{
     const {style:s,position:p}=effective;
-    const plan=describe(effective,reading,language),anchor=plan.anchor;
+    const plan=describe(effective,reading,language,rule),anchor=plan.anchor;
+    const scaleActive=effective.color_scale?.enabled===true&&effective.color_scale.valid===true;
+    const valueColor=scaleActive?displayColor(rule.color):rule.color!=='auto'?rule.color:displayColor(s.value_color);
     const history=!editable&&HASSStudioHA.entityId(reading.historyEntity);
     const action=kind=>kind==='value'&&history?' data-more="'+esc(history)+'" pointer-events="all" cursor="pointer"':'';
     const attrs=(kind)=>' font-size="'+s[kind+'_size']+'" font-weight="'+s[kind+'_weight']+
       '" font-style="'+(s[kind+'_italic']?'italic':'normal')+'" fill="'+
-      (kind==='value'&&rule.color!=='auto'?rule.color:displayColor(s[kind+'_color']))+'"'+action(kind);
+      (kind==='value'?valueColor:displayColor(s[kind+'_color']))+'"'+action(kind);
     let markup;
     if(plan.beside){
       markup='<text x="0" y="0" text-anchor="'+anchor+'"><tspan class="ss-readout-name"'+attrs('name')+'>'+
@@ -7095,9 +7385,17 @@ const HASSStudioReadoutRenderer=(()=>{
       markup=plan.lines.map(({kind,text,y})=>'<text class="ss-readout-'+kind+'" x="0" y="'+y+
         '" text-anchor="'+anchor+'"'+attrs(kind)+'>'+esc(text)+'</text>').join('');
     }
+    const layout=editable?geometry.layoutText(s,plan):null;
+    const alarm=editable?layout.alarm:geometry.alarmLayout(s,plan);
+    if(alarm){
+      const a=alarm.appearance;
+      markup+='<text class="ss-readout-alarm'+(a.blink?' ss-readout-alarm-blink':'')+'" x="'+alarm.x+'" y="'+alarm.y+
+        '" text-anchor="'+alarm.anchor+'" font-size="'+a.font_size+'" font-weight="'+a.weight+
+        '" font-style="normal" fill="'+a.color+'" pointer-events="none">'+esc(alarm.text)+'</text>';
+    }
     let hit='';
     if(editable){
-      const b=geometry.localBounds(s,plan),active=selected?.type==='readout'&&selected.ownerId===node.id&&selected.id===raw.id;
+      const b=layout.bounds,active=selected?.type==='readout'&&selected.ownerId===node.id&&selected.id===raw.id;
       hit='<rect class="ss-readout-hit" x="'+(b.x-5)+'" y="'+(b.y-5)+'" width="'+(b.width+10)+
         '" height="'+(b.height+10)+'" rx="3" fill="transparent" stroke="'+(active?'#52bfff':'none')+
         '" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" pointer-events="all"/>';
@@ -7133,17 +7431,19 @@ const HASSStudioReadoutRenderer=(()=>{
     const state=graphicsState?.readoutState?.(createState)||createState();
     state.begin(config,nodes);
     const markup=[];
+    let blinking=false;
     for(const node of nodes)for(const raw of node.readouts||[]){
       const effective=model.effective(raw);
       if(!effective.visible){state.remove(node.id,raw.id);continue;}
       const reading=context.readouts.resolve(node.id,raw,effective);
       // Configuration replacement resets state for native and calculated
       // bindings too; source and provenance changes also reset in the rules.
-      const rule=state.resolve(node.id,raw,reading,'',effective.rules);
+      const rule=state.resolveVisual(node.id,raw,reading,effective,language);
+      if(rule.alarm?.appearance.blink)blinking=true;
       markup.push(renderOne(node,raw,effective,reading,rule,language,editable,selected));
     }
     // Only linked values and editor hit rectangles override inherited pointer-events.
-    return markup.length?'<g class="ss-readout-layer" pointer-events="none">'+markup.join('')+'</g>':'';
+    return markup.length?'<g class="ss-readout-layer" pointer-events="none">'+(blinking?alarmStyles:'')+markup.join('')+'</g>':'';
   };
   return Object.freeze({render,createState,formatValue,describe,suggestPosition});
 })();
@@ -7864,11 +8164,109 @@ const HASSStudioReadoutInspector=(()=>{
     for(const k of parts.slice(0,-1)){if(!record(at[k]))at[k]={};at=at[k];}
     at[parts[parts.length-1]]=value;
   };
+
+  // 18A.16.4: explicit, bounded scale edits. Preserve inactive settings and
+  // unknown fields. Array indices are accepted only in the point allowlist.
+  const initialPoints=()=>[{value:0,color:'#38BDF8'},{value:10,color:'#F87171'}];
+  const hex=v=>typeof v==='string'&&/^#[a-f0-9]{6}$/i.test(v);
+  const editScale=(next,e,path,value,checked)=>{
+    const existing=record(next.color_scale)?next.color_scale:{};
+    const scale=next.color_scale=existing,view=e.color_scale;
+    const finish=()=>{model.effective(next);return next;};
+    if(path==='color_scale.enabled'){
+      if(!boolean(checked))return null;
+      scale.enabled=checked;
+      if(checked&&!own(scale,'mode'))scale.mode='auto';
+      return finish();
+    }
+    if(!view.enabled)return null;
+    if(path==='color_scale.mode'){
+      if(!choice(value,['auto','fixed','step','smooth']))return null;
+      scale.mode=value;
+      if(['step','smooth'].includes(value)){
+        if(!own(scale,'unit'))scale.unit='';
+        if(!own(scale,'points'))scale.points=initialPoints();
+      }
+      return finish();
+    }
+    if(path==='color_scale.fixed_color'){
+      if(view.mode!=='fixed'||!hex(value))return null;
+      scale.fixed_color=value;return finish();
+    }
+    if(!['step','smooth'].includes(view.mode))return null;
+    if(path==='color_scale.unit'){
+      if(!text(value,32)||value!==value.trim()||value==='auto')return null;
+      scale.unit=value;return finish();
+    }
+    if(path==='color_scale.hysteresis'){
+      const v=numeric(value);if(!Number.isFinite(v)||v<0)return null;
+      scale.hysteresis=v;return finish();
+    }
+    const list=scale.points;
+    const count=Array.isArray(list)?list.length:0;
+    if(path==='color_scale.points.reset'){
+      // Explicit repair only when imported shape/count cannot be edited.
+      if(Array.isArray(list)&&count>=2&&count<=10)return null;
+      scale.points=initialPoints();return finish();
+    }
+    if(path==='color_scale.points.add'){
+      if(!Array.isArray(list)||count<2||count>=10)return null;
+      const last=list[count-1]?.value,prev=list[count-2]?.value;
+      if(!Number.isFinite(last)||!Number.isFinite(prev)||last<=prev)return null;
+      const v=last+(last-prev);
+      if(!Number.isFinite(v)||v<=last)return null;
+      list.push({value:v,color:hex(list[count-1].color)?list[count-1].color:'#F87171'});
+      return finish();
+    }
+    if(path==='color_scale.points.remove'){
+      if(!Array.isArray(list)||count<=2||count>10||typeof value!=='string'||!/^([0-9])$/.test(value)||Number(value)>=count)return null;
+      list.splice(Number(value),1);return finish();
+    }
+    const point=/^color_scale\.points\.([0-9])\.(value|color|alarm\.(enabled|color|message_mode|message))$/.exec(path);
+    const edge=/^color_scale\.(lower_alarm|upper_alarm)\.(enabled|threshold|color|message_mode|message)$/.exec(path);
+    const appearance=/^color_scale\.alarm_appearance\.(color|font_size|weight|position|icon|blink)$/.exec(path);
+    let at,key,v=value;
+    if(point){
+      const i=Number(point[1]);
+      if(!Array.isArray(list)||count<2||count>10||i>=count)return null;
+      if(!record(list[i]))list[i]={};
+      at=list[i];key=point[2];
+      if(key.startsWith('alarm.')){
+        if(view.mode!=='step')return null;
+        if(!record(at.alarm))at.alarm={};
+        at=at.alarm;key=point[3];
+        if(key!=='enabled'&&at.enabled!==true)return null;
+      }
+    }else if(edge){
+      if(view.mode!=='smooth')return null;
+      if(!record(scale[edge[1]]))scale[edge[1]]={};
+      at=scale[edge[1]];key=edge[2];
+      if(key!=='enabled'&&at.enabled!==true)return null;
+      if(key==='enabled'&&checked===true&&!Number.isFinite(at.threshold)){
+        const anchors=view.points,endpoint=edge[1]==='lower_alarm'?anchors[0]:anchors[anchors.length-1];
+        if(Number.isFinite(endpoint?.value))at.threshold=endpoint.value;
+      }
+    }else if(appearance){
+      if(!record(scale.alarm_appearance))scale.alarm_appearance={};
+      at=scale.alarm_appearance;key=appearance[1];
+    }else return null;
+    if(['enabled','icon','blink'].includes(key)){v=checked;if(!boolean(v))return null;}
+    else if(['value','threshold','font_size'].includes(key)){
+      v=numeric(v);if(!Number.isFinite(v)||key==='font_size'&&!number(v,6,120))return null;
+    }else if(key==='color'){if(!(appearance?color(v):hex(v)))return null;}
+    else if(key==='message_mode'){if(!choice(v,['default','auto','custom']))return null;}
+    else if(key==='message'){if(at.message_mode!=='custom'||!text(v,256))return null;}
+    else if(key==='weight'){if(!choice(v,['normal','bold']))return null;}
+    else if(key==='position'){if(!choice(v,['above','below','left','right']))return null;}
+    else return null;
+    at[key]=v;return finish();
+  };
   // Only UI-owned keys can be written. Unknown saved fields stay opaque.
   const apply=(owner,raw,path,value,checked=false)=>{
     if(!owner||!raw||typeof path!=='string')return null;
     const next=model.preserveList([raw])[0],e=model.effective(raw),s=e.source;
     const root=path.split('.')[0];
+    if(root==='color_scale')return editScale(next,e,path,value,checked);
     let v=value,valid=false;
     if(path==='visible'){v=checked;valid=boolean(v);}
     else if(path==='name')valid=text(v,128);
@@ -7962,8 +8360,8 @@ const HASSStudioReadoutInspector=(()=>{
     const toggle=(g,label,body)=>section(g,label,check(g+'.enabled',t('Włącz','Enable'),e[g].enabled)+(e[g].enabled?body():''),false,
       e[g].enabled?t('Włączone','Enabled'):t('Wyłączone','Disabled'));
     const numberField=(key,label,val,extra='step="any"')=>input(key,label,val,'number',extra);
-    const colorField=(key,label,value)=>HASSStudioMetricForm.colorEditor({
-      title:label,key,value,esc,allowAuto:true,language:lang,
+    const colorField=(key,label,value,allowAuto=true)=>HASSStudioMetricForm.colorEditor({
+      title:label,key,value,esc,allowAuto,language:lang,
       field:(name,_key,val,type,_opts,extra='')=>input(key,name,val,type,
         extra+(type==='text'?' data-readout-color="true"':''))
     });
@@ -8015,6 +8413,72 @@ const HASSStudioReadoutInspector=(()=>{
         input('test.value',t('Wartość','Value'),v,type==='number'?'number':'text',type==='number'?'step="any"':'maxlength="256"'))+
         input('test.unit',t('Jednostka TEST','TEST unit'),e.test.unit,'text','maxlength="32"');
     });
+
+    const scale=e.color_scale;
+    const scaleButton=(key,label,index=null,disabled=false)=>'<button type="button" data-readout-action="'+key+'"'+
+      (index===null?'':' data-scale-index="'+index+'"')+(disabled?' disabled':'')+'>'+esc(label)+'</button>';
+    const alarmFields=(path,a,edge=false)=>check(path+'.enabled',t('Włącz alarm','Enable alarm'),a.enabled)+
+      (a.enabled?(edge?numberField(path+'.threshold',t('Próg alarmu','Alarm threshold'),a.threshold):'')+
+        colorField(path+'.color',t('Kolor wartości w alarmie','Alarm value color'),a.color,false)+
+        select(path+'.message_mode',t('Opis alarmu','Alarm description'),a.message_mode,[
+          ['default','ALARM'],['auto',t('Automatyczny','Automatic')],['custom',t('Własny','Custom')]])+
+        (a.message_mode==='custom'?input(path+'.message',t('Komunikat','Message'),a.message,'text','maxlength="256"'):''):'');
+    const scaleBody=()=>{
+      let body=select('color_scale.mode',t('Tryb kolorystyki','Color mode'),scale.mode,[
+        ['auto',t('Automatyczny','Automatic')],['fixed',t('Stały','Fixed')],['step',t('Skokowy','Step')],['smooth',t('Płynny','Smooth')]]);
+      if(scale.mode==='fixed')body+=colorField('color_scale.fixed_color',t('Kolor wartości','Value color'),scale.fixed_color,false);
+      if(['step','smooth'].includes(scale.mode)){
+        body+=input('color_scale.unit',t('Jednostka porównania (pusta = bez jednostki)','Comparison unit (empty = unitless)'),scale.unit,'text','maxlength="32"')+
+          note(t('Wpisz jednostkę pomiaru, nie jednostkę wyświetlanego tekstu. Pierwszy i ostatni kolor obejmują wartości poza skalą.','Enter the measurement unit, not the displayed text unit. First and last colors extend beyond the scale.'))+
+          '<strong>'+esc(t('Punkty skali','Scale points')+' ('+scale.points.length+'/10)')+'</strong>';
+        const count=Array.isArray(raw.color_scale?.points)?raw.color_scale.points.length:0;
+        if(count<2||count>10)body+=note(t('Nieprawidłowa liczba punktów. Przywrócenie dwóch punktów zastąpi zapisaną listę.','Invalid point count. Resetting to two points will replace the saved list.'))+
+          scaleButton('scale-reset',t('Zastąp listę dwoma punktami','Replace list with two points'));
+        else{
+          body+=scale.points.map((p,i)=>{
+            const key='color_scale.points.'+i;
+            return section('scale-point-'+i,t('Punkt ','Point ')+(i+1)+' · '+(p.value??'—'),
+              numberField(key+'.value',t('Wartość progu','Threshold value'),p.value)+
+              colorField(key+'.color',t('Kolor','Color'),p.color,false)+
+              (scale.mode==='step'?alarmFields(key+'.alarm',p.alarm):'')+
+              scaleButton('scale-remove',t('Usuń punkt','Remove point'),i,count<=2),false,
+              p.alarm.enabled&&scale.mode==='step'?'ALARM':'');
+          }).join('')+scaleButton('scale-add',t('+ Dodaj punkt','+ Add point'),null,count>=10);
+        }
+        if(scale.mode==='smooth')body+=section('scale-low',t('Alarm dolny','Lower alarm'),alarmFields('color_scale.lower_alarm',scale.lower_alarm,true))+
+          section('scale-high',t('Alarm górny','Upper alarm'),alarmFields('color_scale.upper_alarm',scale.upper_alarm,true));
+        const active=scale.mode==='step'?scale.points.some(p=>p.alarm.enabled):scale.lower_alarm.enabled||scale.upper_alarm.enabled;
+        if(active){
+          const a=scale.alarm_appearance;
+          body+=section('scale-alarm-style',t('Wygląd i histereza alarmu','Alarm appearance and hysteresis'),
+            numberField('color_scale.hysteresis',t('Histereza','Hysteresis'),scale.hysteresis,'min="0" step="any"')+
+            colorField('color_scale.alarm_appearance.color',t('Kolor komunikatu','Message color'),a.color)+
+            numberField('color_scale.alarm_appearance.font_size',t('Rozmiar komunikatu','Message size'),a.font_size,'min="6" max="120" step="any"')+
+            select('color_scale.alarm_appearance.weight',t('Grubość','Weight'),a.weight,[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
+            select('color_scale.alarm_appearance.position',t('Położenie komunikatu','Message position'),a.position,[['above',t('Nad','Above')],['below',t('Pod','Below')],['left',t('Z lewej','Left')],['right',t('Z prawej','Right')]])+
+            check('color_scale.alarm_appearance.icon',t('Ikona ostrzeżenia','Warning icon'),a.icon)+
+            check('color_scale.alarm_appearance.blink',t('Miganie','Blink'),a.blink));
+        }
+      }
+      if(reading){
+        // Stateless preview is deliberately not the live hysteresis state.
+        const result=HASSStudioReadoutRules.evaluateScaleAlarm(scale,reading,null,s,lang);
+        const safeColor=color(result.color)&&result.color!=='auto'?result.color:'currentColor';
+        body+='<p class="ss-note">'+esc(t('Podgląd koloru (bez pamięci histerezy): ','Color preview (without hysteresis memory): '))+
+          '<strong style="color:'+safeColor+'">'+esc(HASSStudioReadoutRenderer.formatValue(reading,lang))+'</strong></p>';
+        if(result.alarm){
+          const a=result.alarm.appearance,c=hex(a.color)?a.color:'currentColor';
+          body+='<p class="ss-note" style="color:'+c+';font-size:'+a.font_size+'px;font-weight:'+a.weight+'">'+
+            esc((a.icon?'⚠ ':'')+result.alarm.message)+'</p>';
+        }
+        if(result.status==='unknown')body+=note(t('Brak zgodnej wartości liczbowej do skali.','No compatible numeric value for the scale.'));
+      }
+      if(scale.valid)body+=note(t('Aktywna skala zastępuje wcześniejszy kolor wartości i reguły. Wyłączenie przywraca poprzednie ustawienia.','Active scale replaces the previous value color and rules. Disabling restores previous settings.'));
+      else body+=note(t('Nieprawidłowa skala — dotychczasowe reguły pozostają aktywne.','Invalid scale — previous rules remain active.'));
+      return body;
+    };
+    markup+=toggle('color_scale',t('Skala kolorystyczna i alarmy','Color scale and alarms'),scaleBody);
+    if(scale.enabled&&scale.valid&&e.rules.enabled)markup+=note(t('Dotychczasowe reguły są zachowane, lecz zastąpione przez aktywną skalę.','Previous rules are preserved but superseded by the active scale.'));
     markup+=toggle('rules',t('Ostrzeżenia i alarmy','Warnings and alarms'),()=>note(t('Progi porównują wartość przed zaokrągleniem. Puste progi są nieaktywne.','Thresholds compare unrounded values. Empty thresholds are inactive.'))+
       input('rules.unit',t('Jednostka porównania (pusta = bez jednostki)','Comparison unit (empty = unitless)'),e.rules.unit,'text','maxlength="32"')+
       numberField('rules.hysteresis',t('Histereza','Hysteresis'),e.rules.hysteresis,'min="0" step="any"')+
@@ -9017,11 +9481,18 @@ const HASSStudioStateWatch=(()=>{
     const ids=new Set();
     for(const id of inherited||[])if(isEntity(id))ids.add(id);
     if(config?.layout_mode==='custom'){
+      // Scale payloads contain colors, thresholds and messages, never
+      // entity bindings. Exclude only the known readout scale objects,
+      // not arbitrary fields named color_scale in other device types.
+      const scales=new WeakSet();
+      if(Array.isArray(config.studio_layout?.nodes))for(const n of config.studio_layout.nodes)
+        if(Array.isArray(n?.readouts))for(const r of n.readouts)
+          if(r?.color_scale&&typeof r.color_scale==='object')scales.add(r.color_scale);
       const stack=[config.studio_layout],seen=new WeakSet();
       while(stack.length){
         const value=stack.pop();
         if(isEntity(value)){ids.add(value);continue;}
-        if(!value||typeof value!=='object'||seen.has(value))continue;
+        if(!value||typeof value!=='object'||seen.has(value)||scales.has(value))continue;
         seen.add(value);
         for(const item of Object.values(value))stack.push(item);
       }
@@ -9041,10 +9512,28 @@ const HASSStudioStateWatch=(()=>{
             ids.add(r.source.entity_id);
     return ids;
   };
-  const snapshot=(hass,ids,names=null)=>JSON.stringify(ids.map(id=>{
+  // Only direct entity scales using automatic messages depend on device_class.
+  // Keep the watcher self-contained and avoid normalizing each readout here.
+  const classEntities=config=>{
+    const ids=new Set();
+    if(config?.editor_version!==1||config?.layout_mode!=='custom'||!Array.isArray(config.studio_layout?.nodes))return ids;
+    const automatic=a=>a?.enabled===true&&a.message_mode==='auto';
+    for(const node of config.studio_layout.nodes)if(Array.isArray(node?.readouts))for(const r of node.readouts){
+      const s=r?.color_scale;
+      if(r?.visible===false||r?.source?.kind!=='entity'||!isEntity(r.source.entity_id)||s?.enabled!==true)continue;
+      if(s.mode==='step'&&Array.isArray(s.points)&&s.points.length<=10&&s.points.some(p=>automatic(p?.alarm))||
+         s.mode==='smooth'&&(automatic(s.lower_alarm)||automatic(s.upper_alarm)))ids.add(r.source.entity_id);
+    }
+    return ids;
+  };
+  const snapshot=(hass,ids,names=null,classes=null)=>JSON.stringify(ids.map(id=>{
     const item=hass?.states?.[id];
     const entry=[item?.state??null,item?.attributes?.unit_of_measurement??null];
     if(names?.has(id))entry.push(item?.attributes?.friendly_name??null);
+    if(classes?.has(id)){
+      const cls=item?.attributes?.device_class;
+      entry.push(typeof cls==='string'&&cls.length<=64?cls:null);
+    }
     return entry;
   }));
   const changed=card=>{
@@ -9052,10 +9541,10 @@ const HASSStudioStateWatch=(()=>{
     let watch=card._studioStateWatch;
     if(!watch||watch.config!==card._cfg||watch.inherited!==card._ents){
       watch={config:card._cfg,inherited:card._ents,
-        ids:entities(card._cfg,card._ents),names:nameEntities(card._cfg),snapshot:undefined};
+        ids:entities(card._cfg,card._ents),names:nameEntities(card._cfg),classes:classEntities(card._cfg),snapshot:undefined};
       card._studioStateWatch=watch;
     }
-    const next=snapshot(card._hass,watch.ids,watch.names);
+    const next=snapshot(card._hass,watch.ids,watch.names,watch.classes);
     if(next===watch.snapshot)return false;
     watch.snapshot=next;
     return true;
@@ -10553,6 +11042,15 @@ const HASSStudioDesignerController=(()=>{
       if(button?.dataset.readoutAction){
         if(!HASSStudioReadoutInteraction.enabled(this._config)||!selection)return;
         const action=button.dataset.readoutAction,model=get();
+        if(['scale-add','scale-remove','scale-reset'].includes(action)&&selection.type==='readout'){
+          if(drag||button.disabled)return;
+          const hit=HASSStudioReadoutInteraction.find(model,selection,true);if(!hit)return;
+          const path='color_scale.points.'+action.slice(6);
+          const updated=HASSStudioReadoutInspector.apply(hit.owner,hit.raw,path,button.dataset.scaleIndex??'');
+          if(!updated||JSON.stringify(updated)===JSON.stringify(hit.raw))return;
+          hit.owner.readouts=hit.owner.readouts.map(r=>r.id===hit.raw.id?updated:r);
+          commit(model);render();return;
+        }
         if(action==='owner'&&selection.type==='readout'){setSelected('node',selection.ownerId);return;}
         if(action==='delete'&&selection.type==='readout'){deleteSelection();return;}
         if(action==='copy'&&selection.type==='readout'){copySelection();return;}
@@ -11138,6 +11636,7 @@ const HASSStudioTestViewer = (() => {
   };
   WarmwasserSchemaCard.prototype.disconnectedCallback=function(){
     this._studioSuspended=true;
+    this._studioStateWatch=null;
     disposeCard.call(this);
     nativeCardDisconnected?.call(this);
   };
@@ -11292,6 +11791,9 @@ const HASSStudioTestViewer = (() => {
       this._update();
     }
     set hass(hass) {
+      // Availability is distinct from individual sensor values. An identical
+      // snapshot after reconnect must still replace the waiting message.
+      if (!!this._hass?.states !== !!hass?.states) this._dirty = true;
       this._hass = hass;
       this._update();
     }
@@ -11311,6 +11813,7 @@ const HASSStudioTestViewer = (() => {
       this._rootClick = null;
       this._graphicsState?.clear();
       this._graphicsState = null;
+      this._studioStateWatch = null;
     }
     _ensureRoot() {
       const root = this.shadowRoot || this.attachShadow({ mode:'open' });
@@ -11357,6 +11860,7 @@ const HASSStudioTestViewer = (() => {
           this._cfg,this._hass,this._graphicsState);
       }
       if (!hasHass || this._cfg.layout_mode !== 'custom') {
+        if (!hasHass) this._studioStateWatch = null;
         this._graphicsState?.readoutState?.()?.clear();
         HASSStudioTestViewer.disposeCamera(this);
         return;

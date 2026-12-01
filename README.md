@@ -36,12 +36,39 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.103-dev**.
+Installed development build: **0.4.110-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 0c10eba1558cf8084caeea67684c2713c7027d0b -->
+<!-- HASS-STUDIO-SOURCE: e5697c1eb63ebdeb96f65c78bc0950eacf3dca4e -->
+
+### 0.4.110-dev — od 0.4.103-dev
+
+**Nowe funkcje**
+- integrate universal color scales and alarm geometry into SVG
+- configure universal readout scales and alarms in inspector
+- evaluate shared readout scale alarms and localized descriptions
+- evaluate universal readout step and smooth color scales
+- define optional universal readout color scale and alarm model
+
+**Poprawki**
+- close 18A audit with HA availability and malformed unit safeguards
+
+**Wydajność**
+- audit active readout scales and harden visual alarm rendering
+
+**Dokumentacja, testy i narzędzia**
+- scope active-scale instrumentation to owning source modules
+- correctly isolate SVG readout layer in compatibility regression
+- recognize exact reviewed scale action in controller fingerprint gate
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić wyświetlanie SVG, animacje i połączenia urządzeń.
+
+---
 
 ### 0.4.103-dev — od 0.4.102-dev
 
