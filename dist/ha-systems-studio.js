@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.110-dev';
+const VERSION = '0.4.112-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.110-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.112-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -6503,6 +6503,107 @@ const HASSStudioReadoutRules=(()=>{
       alarm_appearance,issues:[...new Set(issues)],valid:issues.length===0};
   };
 
+
+  // 18A.16.6A — next-generation explicit intervals, model only.
+  // Separate optional contract from legacy color_scale; renderer migration
+  // is deliberately deferred. No writes or automatic unit binding on load.
+  const intervalDefaults=Object.freeze({
+    present:false,version:1,mode:'fixed',fixed_color:'auto',
+    unit_mode:'auto',reference_unit:null,step:Object.freeze([]),smooth:Object.freeze([]),
+    issues:Object.freeze([]),valid:true,ready:true
+  });
+  const normalizeIntervals=raw=>{
+    if(raw===undefined)return intervalDefaults;
+    const issues=[];
+    const object=v=>record(v)&&!(Symbol.toStringTag in v)&&Object.prototype.toString.call(v)==='[object Object]';
+    const hex=v=>typeof v==='string'&&/^#[a-f0-9]{6}$/i.test(v);
+    const bool=v=>typeof v==='boolean';
+    const choose=(...choices)=>v=>choices.includes(v);
+    const unit=v=>typeof v==='string'&&v.length<=32&&v===v.trim()&&v!=='auto';
+    const read=(obj,key,fallback,valid,path,required=false)=>{
+      const d=Object.getOwnPropertyDescriptor(obj,key);
+      if(!d){if(required)issues.push(path);return fallback;}
+      if(d.enumerable&&own(d,'value')&&valid(d.value))return d.value;
+      issues.push(path);return fallback;
+    };
+    const source=object(raw)?raw:{};
+    if(!object(raw))issues.push('value_colors');
+    const get=(key,fallback,valid,required=false)=>read(source,key,fallback,valid,'value_colors.'+key,required);
+    const version=get('version',1,v=>v===1,true);
+    const mode=get('mode','fixed',choose('fixed','step','smooth'),true);
+    const fixed_color=get('fixed_color','auto',color);
+    const unit_mode=get('unit_mode','auto',choose('auto','manual','unitless'));
+    // null = not yet bound; empty string = explicitly unitless.
+    const reference_unit=get('reference_unit',null,v=>v===null||unit(v));
+    if(unit_mode==='manual'&&(reference_unit===null||reference_unit===''))issues.push('value_colors.reference_unit');
+    if(unit_mode==='unitless'&&reference_unit!=='')issues.push('value_colors.reference_unit');
+    const list=kind=>{
+      const path='value_colors.'+kind,a=get(kind,[],Array.isArray),out=[];
+      if(a.length>10){issues.push(path+'.count');return out;}
+      const ids=new Set();
+      for(let i=0;i<a.length;i++){
+        const at=path+'['+i+']',obj=read(a,i,{},object,at,true);
+        const f=(k,d,v,required=false)=>read(obj,k,d,v,at+'.'+k,required);
+        const id=f('id','',v=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v),true);
+        if(id&&ids.has(id))issues.push(at+'.id');ids.add(id);
+        const from=f('from',null,finite,true),to=f('to',null,finite,true);
+        if(from!==null&&to!==null&&(!(from<to)||kind==='smooth'&&!finite(to-from)))issues.push(at+'.range');
+        const colors=kind==='step'?{color:f('color','#e5eef5',hex,true)}:
+          {start_color:f('start_color','#38bdf8',hex,true),end_color:f('end_color','#f87171',hex,true)};
+        const alarm=f('alarm',{},object),ap=at+'.alarm';
+        const af=(k,d,v)=>read(alarm,k,d,v,ap+'.'+k);
+        const enabled=af('enabled',false,bool);
+        const trigger=kind==='smooth'?af('trigger','range',choose('range','above','below')):'range';
+        const threshold=kind==='smooth'?af('threshold',null,v=>v===null||finite(v)):null;
+        const hysteresis=af('hysteresis',0,v=>finite(v)&&v>=0);
+        if(enabled&&trigger!=='range'&&(threshold===null||from===null||to===null||threshold<from||threshold>to))
+          issues.push(ap+'.threshold');
+        if(enabled&&from!==null&&to!==null){
+          const lo=trigger==='above'?threshold:from,hi=trigger==='below'?threshold:to;
+          if(lo!==null&&!finite(lo-hysteresis)||hi!==null&&!finite(hi+hysteresis))issues.push(ap+'.hysteresis');
+        }
+        const appearance=af('appearance',{},object),d=alarmAppearanceDefaults;
+        const pf=(k,v)=>read(appearance,k,d[k],v,ap+'.appearance.'+k);
+        out.push({id,from,to,...colors,alarm:{enabled,trigger,threshold,hysteresis,
+          color:af('color',scaleAlarmDefaults.color,hex),
+          message_mode:af('message_mode','default',choose('default','auto','custom')),
+          message:af('message','',v=>typeof v==='string'&&v.length<=256),
+          appearance:{color:pf('color',color),font_size:pf('font_size',v=>finite(v)&&v>=6&&v<=120),
+            weight:pf('weight',choose('normal','bold')),position:pf('position',choose('above','below','left','right')),
+            icon:pf('icon',bool),blink:pf('blink',bool)}}});
+      }
+      // Validate overlap regardless of saved order. Preserve order and IDs
+      // for editing; the evaluator can choose the numerically next interval.
+      for(let i=0;i<out.length;i++)for(let j=i+1;j<out.length;j++){
+        const a=out[i],b=out[j];
+        if([a.from,a.to,b.from,b.to].every(finite)&&a.from<b.to&&b.from<a.to)
+          issues.push(path+'['+j+'].overlap');
+      }
+      return out;
+    };
+    const step=list('step'),smooth=list('smooth');
+    const valid=issues.length===0;
+    const ready=valid&&(mode==='fixed'||(mode==='step'?step:smooth).length===0||reference_unit!==null);
+    return {present:true,version,mode,fixed_color,unit_mode,reference_unit,step,smooth,issues:[...new Set(issues)],valid,ready};
+  };
+  // Explicit editor-time binding helper. Never silently reinterpret existing
+  // numeric thresholds when the source or selected comparison unit changes.
+  // Caller must persist the proposed unit as part of a reviewed edit.
+  const intervalUnit=(config,reading)=>{
+    const source=reading?.comparisonUnit;
+    if(!config?.valid)return {status:'invalid',unit:null,value:null};
+    if(reading?.known!==true||reading.kind!=='number'||!finite(reading.comparisonValue)||typeof source!=='string')
+      return {status:'unknown',unit:config.reference_unit,value:null};
+    if(config.reference_unit===null){
+      if(config.unit_mode!=='auto'||source.length>32||source!==source.trim()||source==='auto')
+        return {status:'incompatible',unit:null,value:null};
+      return {status:'unbound',unit:source,value:null};
+    }
+    const value=ha.convertUnit(reading.comparisonValue,source,config.reference_unit);
+    return finite(value)?{status:'ready',unit:config.reference_unit,value}:
+      {status:'incompatible',unit:config.reference_unit,value:null};
+  };
+
   // 18A.16.2 — pure color evaluation over the validated effective scale.
   // Use original comparison value/unit, never display rounding or relabeling.
   // No alarm evaluation, history state, or renderer changes in this stage.
@@ -6517,6 +6618,37 @@ const HASSStudioReadoutRules=(()=>{
       out+=Math.round(start+(end-start)*t).toString(16).padStart(2,'0');
     }
     return out;
+  };
+
+  // 18A.16.6B — explicit interval colors over the effective model.
+  // Both ends are included unless a touching interval starts at the same
+  // value. Its lower endpoint wins regardless of saved array order.
+  // No sorting, mutation, extrapolation or alarm state.
+  const intervalResult=(status,color='auto',reason=null,issues=[],comparisonValue=null,comparisonUnit=null,intervalId=null,intervalIndex=null)=>
+    ({status,color,reason,issues:[...issues],comparisonValue,comparisonUnit,intervalId,intervalIndex});
+  const evaluateIntervals=(config,reading)=>{
+    if(!config?.present)return intervalResult('disabled');
+    if(config.valid!==true)return intervalResult('invalid','auto','invalid_value_colors',config.issues);
+    if(config.mode==='fixed')return intervalResult('normal',config.fixed_color);
+    const list=config[config.mode];
+    if(!list.length)return intervalResult('normal','auto','empty_intervals');
+    const converted=intervalUnit(config,reading);
+    if(converted.status!=='ready'){
+      const reason=converted.status==='unbound'?'unbound_reference_unit':
+        converted.status==='incompatible'?'incompatible_comparison_unit':'non_numeric_or_missing';
+      const issues=converted.status==='unbound'||converted.status==='incompatible'?['value_colors.reference_unit']:[];
+      return intervalResult('unknown','auto',reason,issues);
+    }
+    const v=converted.value,u=converted.unit;
+    let index=-1;
+    for(let i=0;i<list.length;i++){
+      const r=list[i];
+      if(v>=r.from&&v<=r.to&&(index===-1||r.from>list[index].from))index=i;
+    }
+    if(index===-1)return intervalResult('normal','auto','outside_intervals',[],v,u);
+    const r=list[index],c=config.mode==='step'?r.color:
+      interpolateColor(r.start_color,r.end_color,(v-r.from)/(r.to-r.from));
+    return intervalResult('normal',c,null,[],v,u,r.id,index);
   };
   const evaluateScale=(scale,reading)=>{
     if(!scale||scale.enabled!==true)return scaleResult('disabled','auto',null,scale?.issues||[]);
@@ -6721,7 +6853,7 @@ const HASSStudioReadoutRules=(()=>{
     const size=()=>[...owners.values()].reduce((s,m)=>s+m.size,0);
     return Object.freeze({resolve,resolveVisual,retain,remove,clear,size});
   };
-  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm});
+  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm,intervalDefaults,normalizeIntervals,intervalUnit,evaluateIntervals});
 })();
 
 
@@ -6747,7 +6879,8 @@ const HASSStudioReadoutModel=(()=>{
       align:'left',name_placement:'above'}),
     test:Object.freeze({enabled:false,value:null,unit:'auto'}),
     rules:Object.freeze({enabled:false}),
-    color_scale:HASSStudioReadoutRules.scaleDefaults
+    color_scale:HASSStudioReadoutRules.scaleDefaults,
+    value_colors:HASSStudioReadoutRules.intervalDefaults
   });
   const fail=(path,message)=>{throw new TypeError(path+': '+message);};
   // Clone JSON-compatible config without invoking serialization hooks, dropping
@@ -6889,12 +7022,16 @@ const HASSStudioReadoutModel=(()=>{
     const color_scale=HASSStudioReadoutRules.normalizeScale(!scaleField?undefined:
       scaleField.enumerable&&own(scaleField,'value')?scaleField.value:null);
     issues.push(...color_scale.issues);
+    const intervalField=Object.getOwnPropertyDescriptor(raw,'value_colors');
+    const value_colors=HASSStudioReadoutRules.normalizeIntervals(!intervalField?undefined:
+      intervalField.enumerable&&own(intervalField,'value')?intervalField.value:null);
+    issues.push(...value_colors.issues);
     const source=raw.source.kind==='entity'?{kind:'entity',entity_id:raw.source.entity_id}:
       {kind:raw.source.kind,key:raw.source.key};
     if(source.kind==='calculated')for(const k of ['network_id','port_id'])
       if(own(raw.source,k))source[k]=raw.source[k];
     return {id:raw.id,source,visible:field(raw,'visible',true,bool,'readout'),
-      name:field(raw,'name','',text(128),'readout'),position:pos,format,style,test,rules,color_scale,issues};
+      name:field(raw,'name','',text(128),'readout'),position:pos,format,style,test,rules,color_scale,value_colors,issues};
   };
   const copyData=(value,path='configuration')=>copy(value,path);
   return Object.freeze({defaults,preserveList,allocateId,create,effective,copyData});
