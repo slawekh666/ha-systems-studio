@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.113-dev';
+const VERSION = '0.4.114-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.113-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.114-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -8454,12 +8454,161 @@ const HASSStudioReadoutInspector=(()=>{
     else return null;
     at[key]=v;return finish();
   };
+
+  // 18A.16.6D: only the value's appearance owns the new interval draft.
+  const intervalRules=HASSStudioReadoutRules;
+  const validUnit=v=>text(v,32)&&v===v.trim()&&v!=='auto';
+  const sourceUnit=reading=>reading?.known===true&&reading.kind==='number'&&
+    Number.isFinite(reading.comparisonValue)&&validUnit(reading.comparisonUnit)?reading.comparisonUnit:null;
+  const intervalLists=c=>[c.step,c.smooth].filter(Array.isArray);
+  const hasRanges=c=>intervalLists(c).some(a=>a.length>0);
+  // Reference changes are atomic for both stored modes. Absolute temperature
+  // thresholds convert with offsets; hysteresis converts as a difference.
+  // Never relabel a configured range or convert its displayed text.
+  const changeReference=(c,u,reading)=>{
+    const from=c.reference_unit??null,src=sourceUnit(reading),convert=HASSStudioHA.convertUnit;
+    if(src!==null&&!Number.isFinite(convert(0,src,u)))return false;
+    if(from===u){c.reference_unit=u;return true;}
+    if(from!==null&&hasRanges(c)){
+      if(!validUnit(from)||!Number.isFinite(convert(0,from,u)))return false;
+      const factor=convert(1,from,u)-convert(0,from,u);
+      if(!Number.isFinite(factor)||factor<=0)return false;
+      for(const list of intervalLists(c))for(const r of list){
+        if(!record(r)||!Number.isFinite(r.from)||!Number.isFinite(r.to))return false;
+        r.from=convert(r.from,from,u);r.to=convert(r.to,from,u);
+        if(!Number.isFinite(r.from)||!Number.isFinite(r.to)||r.from>=r.to)return false;
+        if(record(r.alarm)){
+          if(r.alarm.threshold!=null){
+            const v=convert(r.alarm.threshold,from,u);
+            if(!Number.isFinite(v))return false;r.alarm.threshold=v;
+          }
+          if(own(r.alarm,'hysteresis')){
+            const h=r.alarm.hysteresis,v=h*factor;
+            if(!Number.isFinite(h)||h<0||!Number.isFinite(v)||h>0&&v===0)return false;
+            r.alarm.hysteresis=v;
+          }
+        }
+      }
+      c.reference_unit=u;
+      return intervalRules.normalizeIntervals(c).valid;
+    }
+    c.reference_unit=u;return true;
+  };
+  const editIntervals=(next,e,path,value,checked,reading)=>{
+    if(!e.style.enabled)return null;
+    // Do not overwrite an unknown future version or malformed root.
+    if(own(next,'value_colors')&&(!record(next.value_colors)||next.value_colors.version!==1))return null;
+    const c=next.value_colors??(next.value_colors={version:1,mode:'fixed',fixed_color:e.style.value_color,
+      unit_mode:'auto',reference_unit:null,step:[],smooth:[]});
+    const mode=e.value_colors.present?e.value_colors.mode:'fixed';
+    const finish=()=>{model.effective(next);return next;};
+    if(path==='value_colors.mode'){
+      if(!choice(value,['fixed','step','smooth']))return null;
+      c.mode=value;return finish();
+    }
+    if(path==='value_colors.fixed_color'){
+      if(mode!=='fixed'||!color(value))return null;
+      c.fixed_color=value;return finish();
+    }
+    if(!['step','smooth'].includes(mode))return null;
+    const unitMode=e.value_colors.unit_mode;
+    if(path==='value_colors.unit_mode'){
+      if(!choice(value,['auto','manual','unitless']))return null;
+      c.unit_mode=value;
+      if(value==='unitless'){
+        if(!changeReference(c,'',reading))return null;
+      }else if(value==='manual'){
+        if(c.reference_unit===''){
+          if(hasRanges(c))return null;
+          c.reference_unit=null;
+        }
+        if(c.reference_unit==null){
+          const u=sourceUnit(reading);if(u)c.reference_unit=u;
+        }
+      }
+      // Auto preserves an already pinned reference, even if HA has changed.
+      return finish();
+    }
+    if(path==='value_colors.reference_unit'){
+      if(unitMode!=='manual'||!validUnit(value)||!value||!changeReference(c,value,reading))return null;
+      return finish();
+    }
+    if(path==='value_colors.bind'){
+      const u=sourceUnit(reading);
+      if(unitMode!=='auto'||c.reference_unit!=null||u===null)return null;
+      c.reference_unit=u;return finish();
+    }
+    const prefix='value_colors.'+mode+'.';
+    if(!path.startsWith(prefix))return null;
+    const key=path.slice(prefix.length),list=c[mode];
+    if(key==='reset'){
+      if(list===undefined||Array.isArray(list)&&list.length<=10)return null;
+      c[mode]=[];return finish();
+    }
+    if(key==='add'){
+      if(list!==undefined&&!Array.isArray(list)||list?.length>=10)return null;
+      if(list?.some(r=>!record(r)||!Number.isFinite(r.from)||!Number.isFinite(r.to)||r.from>=r.to))return null;
+      const a=list??(c[mode]=[]),first=!hasRanges(c);
+      const from=a.length?Math.max(...a.map(r=>r.to)):0,to=from+10;
+      if(!Number.isFinite(to)||to<=from)return null;
+      const ids=new Set(a.map(r=>r.id));let n=1;while(ids.has('r'+n))n++;
+      if(first&&unitMode==='auto'&&c.reference_unit==null){
+        const u=sourceUnit(reading);if(u!==null)c.reference_unit=u;
+      }
+      a.push({id:'r'+n,from,to,...(mode==='step'?{color:'#38BDF8'}:{start_color:'#38BDF8',end_color:'#F87171'})});
+      return finish();
+    }
+    if(!Array.isArray(list)||list.length>10)return null;
+    if(key==='remove'){
+      if(typeof value!=='string'||!/^[0-9]$/.test(value)||Number(value)>=list.length)return null;
+      list.splice(Number(value),1);return finish();
+    }
+    const match=/^([0-9])\.(from|to|color|start_color|end_color|alarm\.(enabled|trigger|threshold|hysteresis|color|message_mode|message|appearance\.(color|font_size|weight|position|icon|blink)))$/.exec(key);
+    if(!match||Number(match[1])>=list.length||!record(list[Number(match[1])]))return null;
+    const r=list[Number(match[1])];let at=r,k=match[2],v=value;
+    if(k.startsWith('alarm.')){
+      if(!record(r.alarm))r.alarm={};
+      at=r.alarm;k=match[3];
+      if(k!=='enabled'&&at.enabled!==true)return null;
+      if(k==='trigger'){
+        if(mode!=='smooth'||!choice(v,['range','above','below']))return null;
+        if(v!=='range'&&!Number.isFinite(at.threshold)&&Number.isFinite(r.from)&&Number.isFinite(r.to))
+          at.threshold=r.from+(r.to-r.from)/2;
+      }else if(k==='threshold'){
+        if(mode!=='smooth'||!['above','below'].includes(at.trigger))return null;
+        v=numeric(v);if(!Number.isFinite(v))return null;
+      }else if(k==='hysteresis'){v=numeric(v);if(!Number.isFinite(v)||v<0)return null;}
+      else if(k==='enabled'){v=checked;if(!boolean(v))return null;}
+      else if(k==='color'){if(!hex(v))return null;}
+      else if(k==='message_mode'){if(!choice(v,['default','auto','custom']))return null;}
+      else if(k==='message'){if(at.message_mode!=='custom'||!text(v,256))return null;}
+      else if(k.startsWith('appearance.')){
+        if(!record(at.appearance))at.appearance={};
+        at=at.appearance;k=match[4];
+        if(k==='color'){if(!color(v))return null;}
+        else if(k==='font_size'){v=numeric(v);if(!number(v,6,120))return null;}
+        else if(k==='weight'){if(!choice(v,['normal','bold']))return null;}
+        else if(k==='position'){if(!choice(v,['above','below','left','right']))return null;}
+        else if(k==='icon'||k==='blink'){v=checked;if(!boolean(v))return null;}
+        else return null;
+      }else return null;
+    }else if(k==='from'||k==='to'){
+      v=numeric(v);if(!Number.isFinite(v))return null;
+    }else if(k==='color'){
+      if(mode!=='step'||!hex(v))return null;
+    }else if(k==='start_color'||k==='end_color'){
+      if(mode!=='smooth'||!hex(v))return null;
+    }else return null;
+    at[k]=v;return finish();
+  };
+
   // Only UI-owned keys can be written. Unknown saved fields stay opaque.
-  const apply=(owner,raw,path,value,checked=false)=>{
+  const apply=(owner,raw,path,value,checked=false,reading=null)=>{
     if(!owner||!raw||typeof path!=='string')return null;
     const next=model.preserveList([raw])[0],e=model.effective(raw),s=e.source;
     const root=path.split('.')[0];
     if(root==='color_scale')return editScale(next,e,path,value,checked);
+    if(root==='value_colors')return editIntervals(next,e,path,value,checked,reading);
     let v=value,valid=false;
     if(path==='visible'){v=checked;valid=boolean(v);}
     else if(path==='name')valid=text(v,128);
@@ -8590,10 +8739,90 @@ const HASSStudioReadoutInspector=(()=>{
       numberField('position.rotation',t('Obrót (°)','Rotation (°)'),e.position.rotation,'min="-360" max="360" step="any"'));
     markup+=toggle('format',t('Formatowanie','Formatting'),()=>input('format.unit',t('Jednostka (auto / pusta = bez jednostki)','Unit (auto / empty = hidden)'),e.format.unit,'text','maxlength="32"')+
       numberField('format.decimals',t('Miejsca dziesiętne (puste = auto)','Decimals (empty = auto)'),e.format.decimals,'min="0" max="6" step="1"'));
+
+    const intervals=e.value_colors;
+    const intervalButton=(action,label,index=null,disabled=false)=>'<button type="button" data-readout-action="'+action+'"'+
+      (index===null?'':' data-interval-index="'+index+'"')+(disabled?' disabled':'')+'>'+esc(label)+'</button>';
+    const unitLabel=u=>u===null?t('nieustalona','unbound'):u===''?t('bez jednostki','unitless'):u;
+    const intervalAlarmFields=(key,a,mode)=>{
+      let body=check(key+'.enabled',t('Włącz alarm','Enable alarm'),a.enabled);
+      if(!a.enabled)return body;
+      if(mode==='smooth')body+=select(key+'.trigger',t('Warunek alarmu','Alarm trigger'),a.trigger,[
+        ['range',t('Cały przedział','Entire interval')],['above',t('Powyżej lub równo','At or above')],['below',t('Poniżej lub równo','At or below')]])+
+        (a.trigger==='range'?'':numberField(key+'.threshold',t('Próg alarmu','Alarm threshold'),a.threshold));
+      body+=colorField(key+'.color',t('Kolor wartości w alarmie','Alarm value color'),a.color,false)+
+        select(key+'.message_mode',t('Opis alarmu','Alarm description'),a.message_mode,[
+          ['default','ALARM'],['auto',t('Automatyczny','Automatic')],['custom',t('Własny','Custom')]])+
+        (a.message_mode==='custom'?input(key+'.message',t('Komunikat','Message'),a.message,'text','maxlength="256"'):'')+
+        numberField(key+'.hysteresis',t('Histereza','Hysteresis'),a.hysteresis,'min="0" step="any"');
+      const p=key+'.appearance',v=a.appearance;
+      return body+section('interval-appearance-'+key,t('Wygląd komunikatu','Message appearance'),
+        colorField(p+'.color',t('Kolor komunikatu','Message color'),v.color)+
+        numberField(p+'.font_size',t('Rozmiar komunikatu','Message size'),v.font_size,'min="6" max="120" step="any"')+
+        select(p+'.weight',t('Grubość','Weight'),v.weight,[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
+        select(p+'.position',t('Położenie komunikatu','Message position'),v.position,[['above',t('Nad','Above')],['below',t('Pod','Below')],['left',t('Z lewej','Left')],['right',t('Z prawej','Right')]])+
+        check(p+'.icon',t('Ikona ostrzeżenia','Warning icon'),v.icon)+check(p+'.blink',t('Miganie','Blink'),v.blink));
+    };
+    const valueColors=()=>{
+      if(intervals.present&&(!record(raw.value_colors)||raw.value_colors.version!==1))
+        return note(t('Nieobsługiwana konfiguracja kolorów wartości — zachowano zapisane dane.','Unsupported value color configuration — saved data retained.'));
+      const mode=intervals.mode,root='value_colors';
+      let body=select(root+'.mode',t('Tryb kolorystyki','Color mode'),mode,[
+        ['fixed',t('Stały','Fixed')],['step',t('Skokowy','Step')],['smooth',t('Płynny','Smooth')]]);
+      if(mode==='fixed'){
+        body+=colorField(intervals.present?root+'.fixed_color':'style.value_color',t('Kolor','Color'),
+          intervals.present?intervals.fixed_color:e.style.value_color);
+      }else{
+        const u=sourceUnit(reading),ref=intervals.reference_unit;
+        body+=select(root+'.unit_mode',t('Jednostka porównania','Comparison unit'),intervals.unit_mode,[
+          ['auto',t('Automatyczna','Automatic')+' ('+unitLabel(ref??u)+')'],['manual',t('Ręczna','Manual')],['unitless',t('Bez jednostki','Unitless')]]);
+        if(intervals.unit_mode==='manual')body+=input(root+'.reference_unit',t('Jednostka odniesienia','Reference unit'),ref,'text','maxlength="32"')+
+          note(t('Zmiana na zgodną jednostkę przelicza zapisane granice, progi i histerezę obu skal.','Changing to a compatible unit converts saved bounds, thresholds and hysteresis in both scales.'));
+        if(intervals.unit_mode==='auto'&&ref===null&&u!==null&&intervals[mode].length)
+          body+=intervalButton('interval-bind',t('Przypisz wykrytą jednostkę: ','Bind detected unit: ')+unitLabel(u));
+        body+=note(t('Źródło: ','Source: ')+unitLabel(u)+' · '+t('Odniesienie: ','Reference: ')+unitLabel(ref));
+        if(ref===null&&intervals[mode].length)body+=note(t('Ustal jednostkę odniesienia przed aktywacją zakresów.','Bind the reference unit before activating ranges.'));
+        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref)))
+          body+=note(t('Niezgodne jednostki — skala i alarm nie porównują wartości.','Incompatible units — scale and alarm do not compare values.'));
+        const saved=raw.value_colors?.[mode],ranges=intervals[mode],prefix=root+'.'+mode;
+        body+='<strong>'+esc(t('Przedziały','Intervals')+' ('+ranges.length+'/10)')+'</strong>';
+        if(saved!==undefined&&(!Array.isArray(saved)||saved.length>10))
+          body+=note(t('Nieprawidłowa lista. Reset jawnie zastąpi ją pustą listą.','Invalid list. Reset explicitly replaces it with an empty list.'))+
+            intervalButton('interval-reset',t('Zastąp pustą listą','Replace with empty list'));
+        else{
+          body+=ranges.map((r,i)=>{
+            const k=prefix+'.'+i;
+            return section('interval-'+mode+'-'+i,t('Przedział ','Interval ')+(i+1)+' · '+(r.from??'—')+'–'+(r.to??'—'),
+              numberField(k+'.from',t('Od','From'),r.from)+numberField(k+'.to',t('Do','To'),r.to)+
+              (mode==='step'?colorField(k+'.color',t('Kolor','Color'),r.color,false):
+                colorField(k+'.start_color',t('Kolor początkowy','Start color'),r.start_color,false)+
+                colorField(k+'.end_color',t('Kolor końcowy','End color'),r.end_color,false))+
+              intervalAlarmFields(k+'.alarm',r.alarm,mode)+intervalButton('interval-remove',t('Usuń przedział','Remove interval'),i),
+              false,r.alarm.enabled?'ALARM':'');
+          }).join('')+intervalButton('interval-add',t('+ Dodaj przedział','+ Add interval'),null,ranges.length>=10);
+        }
+        body+=note(t('Poza przedziałami: kolor automatyczny. Wspólna granica należy do następnego zakresu.','Outside intervals: automatic color. Shared boundary belongs to the next range.'));
+      }
+      if(intervals.present){
+        const result=intervalRules.evaluateIntervalAlarm(intervals,reading,null,s,lang);
+        const c=color(result.color)&&result.color!=='auto'?result.color:'currentColor';
+        if(reading)body+='<p class="ss-note">'+esc(t('Podgląd (bez pamięci histerezy): ','Preview (without hysteresis memory): '))+
+          '<strong style="color:'+c+'">'+esc(HASSStudioReadoutRenderer.formatValue(reading,lang))+'</strong></p>';
+        if(result.alarm){
+          const a=result.alarm.appearance;
+          body+='<p class="ss-note" style="color:'+(hex(a.color)?a.color:'currentColor')+';font-size:'+a.font_size+'px;font-weight:'+a.weight+'">'+
+            esc((a.icon?'⚠ ':'')+result.alarm.message)+'</p>';
+        }
+        if(!intervals.valid)body+=note(t('Nieprawidłowa konfiguracja przedziałów: ','Invalid interval configuration: ')+intervals.issues.join(', '));
+        body+=note(t('Nowe ustawienia działają w podglądzie; schemat używa jeszcze wcześniejszych reguł.','New settings work in preview; the diagram still uses previous rules.'));
+      }
+      return body;
+    };
+
     markup+=toggle('style',t('Wygląd','Appearance'),()=>['name','value'].map(k=>{
       const label=k==='name'?t('Nazwa','Name'):t('Wartość','Value');
       return '<strong>'+esc(label)+'</strong>'+numberField('style.'+k+'_size',t('Rozmiar','Size'),e.style[k+'_size'],'min="6" max="120" step="any"')+
-        colorField('style.'+k+'_color',t('Kolor','Color'),e.style[k+'_color'])+
+        (k==='name'?colorField('style.name_color',t('Kolor','Color'),e.style.name_color):valueColors())+
         select('style.'+k+'_weight',t('Grubość','Weight'),e.style[k+'_weight'],[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
         check('style.'+k+'_italic',t('Kursywa','Italic'),e.style[k+'_italic']);
     }).join('')+select('style.align',t('Wyrównanie','Alignment'),e.style.align,[['left',t('Lewe','Left')],['center',t('Środek','Center')],['right',t('Prawe','Right')]])+
@@ -8670,9 +8899,9 @@ const HASSStudioReadoutInspector=(()=>{
       else body+=note(t('Nieprawidłowa skala — dotychczasowe reguły pozostają aktywne.','Invalid scale — previous rules remain active.'));
       return body;
     };
-    markup+=toggle('color_scale',t('Skala kolorystyczna i alarmy','Color scale and alarms'),scaleBody);
+    if(!intervals.present||scale.enabled)markup+=toggle('color_scale',t('Skala kolorystyczna i alarmy','Color scale and alarms'),scaleBody);
     if(scale.enabled&&scale.valid&&e.rules.enabled)markup+=note(t('Dotychczasowe reguły są zachowane, lecz zastąpione przez aktywną skalę.','Previous rules are preserved but superseded by the active scale.'));
-    markup+=toggle('rules',t('Ostrzeżenia i alarmy','Warnings and alarms'),()=>note(t('Progi porównują wartość przed zaokrągleniem. Puste progi są nieaktywne.','Thresholds compare unrounded values. Empty thresholds are inactive.'))+
+    if(!intervals.present||e.rules.enabled)markup+=toggle('rules',t('Ostrzeżenia i alarmy','Warnings and alarms'),()=>note(t('Progi porównują wartość przed zaokrągleniem. Puste progi są nieaktywne.','Thresholds compare unrounded values. Empty thresholds are inactive.'))+
       input('rules.unit',t('Jednostka porównania (pusta = bez jednostki)','Comparison unit (empty = unitless)'),e.rules.unit,'text','maxlength="32"')+
       numberField('rules.hysteresis',t('Histereza','Hysteresis'),e.rules.hysteresis,'min="0" step="any"')+
       colorField('rules.normal_color',t('Kolor normalny','Normal color'),e.rules.normal_color)+
@@ -10877,7 +11106,10 @@ const HASSStudioDesignerController=(()=>{
         if(!HASSStudioReadoutInteraction.enabled(this._config)||selection?.type!=='readout')return;
         const model=get(),hit=HASSStudioReadoutInteraction.find(model,selection,true);
         if(!hit)return;
-        const updated=HASSStudioReadoutInspector.apply(hit.owner,hit.raw,el.dataset.readoutField,el.value,el.checked);
+        const field=el.dataset.readoutField;
+        const reading=['value_colors.unit_mode','value_colors.reference_unit'].includes(field)?
+          createRenderContext(this._config,this._hass).readouts?.resolve(hit.owner.id,hit.raw):null;
+        const updated=HASSStudioReadoutInspector.apply(hit.owner,hit.raw,field,el.value,el.checked,reading);
         if(!updated){el.setCustomValidity?.(pickLang(this._config,this._hass)==='pl'?'Nieprawidłowa wartość':'Invalid value');el.reportValidity?.();return;}
         el.setCustomValidity?.('');
         if(JSON.stringify(updated)===JSON.stringify(hit.raw))return;
@@ -11235,6 +11467,18 @@ const HASSStudioDesignerController=(()=>{
       if(button?.dataset.readoutAction){
         if(!HASSStudioReadoutInteraction.enabled(this._config)||!selection)return;
         const action=button.dataset.readoutAction,model=get();
+        if(['interval-add','interval-remove','interval-reset','interval-bind'].includes(action)&&selection.type==='readout'){
+          if(drag||button.disabled)return;
+          const hit=HASSStudioReadoutInteraction.find(model,selection,true);if(!hit)return;
+          const view=HASSStudioReadoutModel.effective(hit.raw).value_colors;
+          const path=action==='interval-bind'?'value_colors.bind':'value_colors.'+view.mode+'.'+action.slice(9);
+          const reading=action==='interval-add'||action==='interval-bind'?
+            createRenderContext(this._config,this._hass).readouts?.resolve(hit.owner.id,hit.raw):null;
+          const updated=HASSStudioReadoutInspector.apply(hit.owner,hit.raw,path,button.dataset.intervalIndex??'',false,reading);
+          if(!updated||JSON.stringify(updated)===JSON.stringify(hit.raw))return;
+          hit.owner.readouts=hit.owner.readouts.map(r=>r.id===hit.raw.id?updated:r);
+          commit(model);render();return;
+        }
         if(['scale-add','scale-remove','scale-reset'].includes(action)&&selection.type==='readout'){
           if(drag||button.disabled)return;
           const hit=HASSStudioReadoutInteraction.find(model,selection,true);if(!hit)return;
