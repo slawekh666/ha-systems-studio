@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.119-dev';
+const VERSION = '0.4.120-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.119-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.120-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -6507,7 +6507,7 @@ const HASSStudioReadoutRules=(()=>{
   // 18A.16.6A — next-generation explicit intervals, model only.
   // Separate optional contract from legacy color_scale; renderer migration
   // is deliberately deferred. No writes or automatic unit binding on load.
-  const fixedAlarmDefaults=Object.freeze({enabled:false,trigger:'above',threshold:null,hysteresis:0,
+  const fixedAlarmDefaults=Object.freeze({enabled:false,trigger:'above',threshold:null,hysteresis:0,hysteresis_enabled:false,hysteresis_margin:0,
     color:scaleAlarmDefaults.color,message_mode:'default',message:'',appearance:alarmAppearanceDefaults});
   const intervalDefaults=Object.freeze({
     present:false,version:1,mode:'fixed',fixed_color:'auto',
@@ -6545,7 +6545,10 @@ const HASSStudioReadoutRules=(()=>{
       const enabled=af('enabled',false,bool);
       const trigger=af('trigger',fixed?'above':'range',fixed?choose('above','below'):choose('range','above','below'));
       const threshold=af('threshold',null,v=>v===null||finite(v));
-      const hysteresis=af('hysteresis',0,v=>finite(v)&&v>=0);
+      // Old nonzero margins remain active unless explicitly switched off.
+      const hysteresis_margin=af('hysteresis',0,v=>finite(v)&&v>=0);
+      const hysteresis_enabled=af('hysteresis_enabled',hysteresis_margin>0,bool);
+      const hysteresis=hysteresis_enabled?hysteresis_margin:0;
       if(enabled&&trigger!=='range'&&(threshold===null||!fixed&&(from===null||to===null||threshold<from||threshold>to)))
         issues.push(ap+'.threshold');
       if(enabled){
@@ -6554,7 +6557,7 @@ const HASSStudioReadoutRules=(()=>{
       }
       const appearance=af('appearance',{},object),d=alarmAppearanceDefaults;
       const pf=(k,v)=>read(appearance,k,d[k],v,ap+'.appearance.'+k);
-      return {enabled,trigger,threshold,hysteresis,color:af('color',scaleAlarmDefaults.color,hex),
+      return {enabled,trigger,threshold,hysteresis,hysteresis_enabled,hysteresis_margin,color:af('color',scaleAlarmDefaults.color,hex),
         message_mode:af('message_mode','default',choose('default','auto','custom')),
         message:af('message','',v=>typeof v==='string'&&v.length<=256),
         appearance:{color:pf('color',color),font_size:pf('font_size',v=>finite(v)&&v>=6&&v<=120),
@@ -8368,7 +8371,7 @@ const HASSStudioReadoutInspector=(()=>{
   const model=HASSStudioReadoutModel, resolver=HASSStudioReadoutResolver;
   const record=v=>v&&typeof v==='object'&&!Array.isArray(v);
   const own=(o,k)=>Object.hasOwn(o,k);
-  const groups=['format','style','test','rules'];
+  const groups=['format','style','rules'];
   const boolean=v=>v===true||v===false;
   const text=(v,n)=>typeof v==='string'&&v.length<=n;
   const color=v=>v==='auto'||typeof v==='string'&&/^#[a-f0-9]{6}$/i.test(v);
@@ -8635,7 +8638,7 @@ const HASSStudioReadoutInspector=(()=>{
 
   // A single allowlisted edit path for fixed and interval alarm fields.
   // Legacy alarm.color stays opaque to editing; it remains a message fallback.
-  const alarmPath=/^(enabled|trigger|threshold|hysteresis|message_mode|message|appearance\.(color|font_size|weight|position|icon|blink))$/;
+  const alarmPath=/^(enabled|trigger|threshold|hysteresis_enabled|hysteresis|message_mode|message|appearance\.(color|font_size|weight|position|icon|blink))$/;
   const editAlarm=(c,r,key,value,checked,reading)=>{
     const fixed=r===null,match=alarmPath.exec(key);
     if(!match)return false;
@@ -8654,7 +8657,11 @@ const HASSStudioReadoutInspector=(()=>{
       if(fixed&&!hasComparisonSettings(c)&&c.reference_unit==null&&(c.unit_mode??'auto')==='auto'){
         const u=sourceUnit(reading);if(u!==null)c.reference_unit=u;
       }
-    }else if(k==='hysteresis'){v=numeric(v);if(!Number.isFinite(v)||v<0)return false;}
+    }else if(k==='hysteresis_enabled'){v=checked;if(!boolean(v))return false;}
+    else if(k==='hysteresis'){
+      if(a.hysteresis_enabled===false)return false;
+      v=numeric(v);if(!Number.isFinite(v)||v<0)return false;
+    }
     else if(k==='message_mode'){if(!choice(v,['default','auto','custom']))return false;}
     else if(k==='message'){if(a.message_mode!=='custom'||!text(v,256))return false;}
     else if(k.startsWith('appearance.')){
@@ -8801,10 +8808,10 @@ const HASSStudioReadoutInspector=(()=>{
     }else if(['position.x','position.y','position.rotation'].includes(path)){
       v=numeric(v);const limit=path==='position.rotation'?360:30000;valid=number(v,-limit,limit);
     }else if(groups.some(g=>path===g+'.enabled')){
-      v=checked;valid=boolean(v)&&(root!=='test'||s.kind==='entity');
+      v=checked;valid=boolean(v);
       if(valid&&root==='rules'&&v&&!own(record(next.rules)?next.rules:{},'unit'))set(next,'rules.unit','');
     }else if(groups.includes(root)&&e[root].enabled){
-      if(path==='format.unit'||path==='test.unit')valid=text(v,32);
+      if(path==='format.unit')valid=text(v,32);
       else if(path==='format.decimals'){v=numeric(v,true);valid=v===null||Number.isInteger(v)&&number(v,0,6);}
       else if(['style.name_size','style.value_size'].includes(path)){v=numeric(v);valid=number(v,6,120);}
       else if(['style.name_color','style.value_color','rules.normal_color','rules.warning.color','rules.alarm.color'].includes(path))valid=color(v);
@@ -8812,15 +8819,7 @@ const HASSStudioReadoutInspector=(()=>{
       else if(['style.name_italic','style.value_italic'].includes(path)){v=checked;valid=boolean(v);}
       else if(path==='style.align')valid=choice(v,['left','center','right']);
       else if(path==='style.name_placement')valid=choice(v,['above','below','beside','hidden']);
-      else if(path==='test.value_type'){
-        if(!choice(v,['number','text','boolean','empty']))return null;
-        set(next,'test.value',v==='number'?0:v==='text'?'':v==='boolean'?false:null);return next;
-      }else if(path==='test.value'){
-        const current=e.test.value;
-        if(typeof current==='number'){v=numeric(v);valid=Number.isFinite(v);}
-        else if(typeof current==='boolean'){valid=choice(v,['true','false']);v=v==='true';}
-        else valid=text(v,256);
-      }else if(path==='rules.unit')valid=text(v,32)&&v===v.trim()&&v!=='auto';
+      else if(path==='rules.unit')valid=text(v,32)&&v===v.trim()&&v!=='auto';
       else if(path==='rules.hysteresis'){v=numeric(v);valid=Number.isFinite(v)&&v>=0;}
       else if(/^rules\.(warning|alarm)\.(low|high)$/.test(path)){v=numeric(v,true);valid=v===null||Number.isFinite(v);}
     }
@@ -8911,12 +8910,13 @@ const HASSStudioReadoutInspector=(()=>{
       body+=select(key+'.trigger',t('Warunek alarmu','Alarm trigger'),a.trigger,[
         ...(mode==='fixed'?[]:[['range',t('Cały przedział','Entire interval')]]),
         ['above',t('Powyżej lub równo','At or above')],['below',t('Poniżej lub równo','At or below')]])+
-        (a.trigger==='range'?'':numberField(key+'.threshold',t('Próg alarmu','Alarm threshold'),a.threshold,'step="any"'));
+        (a.trigger==='range'?'':numberField(key+'.threshold',t('Próg włączenia alarmu','Alarm activation threshold'),a.threshold,'step="any"'));
       body+=select(key+'.message_mode',t('Opis alarmu','Alarm description'),a.message_mode,[
           ['default','ALARM'],['auto',t('Automatyczny','Automatic')],['custom',t('Własny','Custom')]])+
         (a.message_mode==='custom'?input(key+'.message',t('Komunikat','Message'),a.message,'text','maxlength="256"'):'')+
-        numberField(key+'.hysteresis',t('Histereza','Hysteresis'),a.hysteresis,'min="0" step="any"')+
-        note(t('Histereza określa margines wyłączenia alarmu, nie próg aktywacji.','Hysteresis is the alarm release margin, not the activation threshold.'));
+        check(key+'.hysteresis_enabled',t('Włącz histerezę wyłączenia alarmu','Enable alarm release hysteresis'),a.hysteresis_enabled)+
+        (a.hysteresis_enabled?numberField(key+'.hysteresis',t('Margines wyłączenia alarmu','Alarm release margin'),a.hysteresis_margin,'min="0" step="any"')+
+          note(t('Histereza opóźnia wyłączenie alarmu o podany margines, nie zmienia progu włączenia.','Hysteresis delays alarm release by the specified margin; it does not change the activation threshold.')):'');
       const p=key+'.appearance',v=a.appearance;
       return body+section('interval-appearance-'+key,t('Wygląd komunikatu','Message appearance'),
         colorField(p+'.color',t('Kolor komunikatu','Message color'),v.color==='auto'?a.color:v.color,false)+
@@ -9100,14 +9100,8 @@ const HASSStudioReadoutInspector=(()=>{
       select('style.name_placement',t('Położenie nazwy','Name placement'),e.style.name_placement,[['above',t('Nad','Above')],['below',t('Pod','Below')],['beside',t('Obok','Beside')],['hidden',t('Ukryta','Hidden')]]):
         (legacyActive(e)?note(t('Włącz Wygląd, aby przenieść ustawienia do nowego modelu.','Enable Appearance to migrate settings to the new model.'))+legacyColors():'')),
       false,e.style.enabled?t('Włączone','Enabled'):t('Wyłączone','Disabled'));
-    if(s.kind==='entity')markup+=toggle('test','TEST',()=>{
-      const v=e.test.value,type=v===null?'empty':typeof v==='string'?'text':typeof v;
-      return note(t('Obowiązuje tryb HA/TEST urządzenia.','Uses the device HA/TEST mode.'))+
-        select('test.value_type',t('Typ wartości','Value type'),type,[['empty',t('Brak','Empty')],['number',t('Liczba','Number')],['text',t('Tekst','Text')],['boolean',t('Logiczna','Boolean')]])+
-        (type==='empty'?'':type==='boolean'?select('test.value',t('Wartość','Value'),v,[['true',t('Tak','Yes')],['false',t('Nie','No')]]):
-        input('test.value',t('Wartość','Value'),v,type==='number'?'number':'text',type==='number'?'step="any"':'maxlength="256"'))+
-        input('test.unit',t('Jednostka TEST','TEST unit'),e.test.unit,'text','maxlength="32"');
-    });
+    // Saved TEST values remain compatible; the dedicated editor is removed.
+    if(s.kind==='entity'&&e.test.enabled)markup+=note(t('Zachowano wcześniejsze dane symulowane w konfiguracji. Nie można już ich edytować w tym panelu.','Previous simulated data is retained in the configuration. It is no longer editable in this panel.'));
 
     const issues=[...new Set([...e.issues,...(reading?.issues||[])])].filter(path=>
       !intervalRules.intervalAppearanceActive(e)||!/^\b(?:rules|color_scale)(?:\.|$)/.test(path));
