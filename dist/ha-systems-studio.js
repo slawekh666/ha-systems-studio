@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.114-dev';
+const VERSION = '0.4.116-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.114-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.116-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -6827,6 +6827,10 @@ const HASSStudioReadoutRules=(()=>{
     return {status,color:status==='normal'?rules.normal_color:rules[status].color,
       comparisonValue:v,comparisonUnit:rules.unit,issues:[],reason:null,active};
   };
+  // 18A.16.6E: appearance checkbox gates the new model only. Invalid
+  // drafts retain the previous valid visual mechanism during migration.
+  const intervalAppearanceActive=e=>e?.style?.enabled===true&&
+    e.value_colors?.present===true&&e.value_colors.valid===true;
   const createState=()=>{
     const owners=new Map();
     const remove=(ownerId,readoutId)=>{
@@ -6865,6 +6869,8 @@ const HASSStudioReadoutRules=(()=>{
     // One instance-local store for legacy and new visual rules. The explicit
     // mode tag prevents stale state crossing the compatibility boundary.
     const resolveVisual=(ownerId,raw,reading,effective,language='pl',bindingToken='')=>{
+      if(intervalAppearanceActive(effective))
+        return resolveIntervals(ownerId,raw,reading,effective,language,bindingToken);
       const scale=effective.color_scale,id=raw.id;
       if(scale?.enabled!==true||scale.valid!==true){
         const legacy=resolve(ownerId,raw,reading,bindingToken,effective.rules);
@@ -6909,7 +6915,7 @@ const HASSStudioReadoutRules=(()=>{
     const size=()=>[...owners.values()].reduce((s,m)=>s+m.size,0);
     return Object.freeze({resolve,resolveVisual,resolveIntervals,retain,remove,clear,size});
   };
-  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm,intervalDefaults,normalizeIntervals,intervalUnit,evaluateIntervals,evaluateIntervalAlarm});
+  return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm,intervalDefaults,normalizeIntervals,intervalUnit,evaluateIntervals,evaluateIntervalAlarm,intervalAppearanceActive});
 })();
 
 
@@ -7550,8 +7556,10 @@ const HASSStudioReadoutRenderer=(()=>{
     const plan=geometry.textPlan(effective.style,clean(reading.name,128),clean(formatValue(reading,language),320));
     // Placement uses the same stateless evaluator; render supplies the actual
     // retained alarm from the per-card store. No second solve or normalization.
-    const alarm=(rule??(effective.color_scale?.enabled?rules.evaluateScaleAlarm(
-      effective.color_scale,reading,null,effective.source,language):null))?.alarm;
+    const alarm=(rule??(rules.intervalAppearanceActive(effective)?
+      rules.evaluateIntervalAlarm(effective.value_colors,reading,null,effective.source,language):
+      effective.color_scale?.enabled?rules.evaluateScaleAlarm(
+        effective.color_scale,reading,null,effective.source,language):null))?.alarm;
     if(alarm)plan.alarm={text:clean((alarm.appearance.icon?'⚠ ':'')+alarm.message,272),appearance:alarm.appearance};
     return plan;
   };
@@ -7563,7 +7571,8 @@ const HASSStudioReadoutRenderer=(()=>{
   const renderOne=(node,raw,effective,reading,rule,language,editable,selected)=>{
     const {style:s,position:p}=effective;
     const plan=describe(effective,reading,language,rule),anchor=plan.anchor;
-    const scaleActive=effective.color_scale?.enabled===true&&effective.color_scale.valid===true;
+    const scaleActive=rules.intervalAppearanceActive(effective)||
+      effective.color_scale?.enabled===true&&effective.color_scale.valid===true;
     const valueColor=scaleActive?displayColor(rule.color):rule.color!=='auto'?rule.color:displayColor(s.value_color);
     const history=!editable&&HASSStudioHA.entityId(reading.historyEntity);
     const action=kind=>kind==='value'&&history?' data-more="'+esc(history)+'" pointer-events="all" cursor="pointer"':'';
@@ -8494,8 +8503,72 @@ const HASSStudioReadoutInspector=(()=>{
     }
     c.reference_unit=u;return true;
   };
+
+  // 18A.16.6F: explicitly archive legacy visual settings, never modify
+  // imported data during load/render. Finite JS numbers form the complete
+  // comparison domain; extrema are used only for equivalent migration.
+  const legacyKeys=['color_scale','rules'];
+  const hasLegacy=raw=>legacyKeys.some(k=>own(raw,k));
+  const legacyActive=e=>e.color_scale.enabled||e.rules.enabled;
+  const emptyColors=(e)=>({version:1,mode:'fixed',fixed_color:e.style.value_color,
+    unit_mode:'auto',reference_unit:null,step:[],smooth:[]});
+  const migrationCandidate=e=>{
+    if(!e.style.enabled||e.value_colors.present||!legacyActive(e))return null;
+    const s=e.color_scale;
+    // Old threshold rules may latch multiple severities independently,
+    // have auto colors and closed opposite boundaries. Do not approximate.
+    if(!s.enabled||!s.valid)return null;
+    const c=emptyColors(e);
+    if(s.mode==='auto'||s.mode==='fixed'){
+      c.fixed_color=s.mode==='auto'?'auto':s.fixed_color;return c;
+    }
+    const p=s.points,min=-Number.MAX_VALUE,max=Number.MAX_VALUE;
+    c.mode=s.mode;c.reference_unit=s.unit;c.unit_mode=s.unit===''?'unitless':'manual';
+    if(s.mode==='step'){
+      // First point's threshold never bounded the old first color.
+      if(p.some(q=>q.alarm.enabled))return null;
+      c.step=p.map((q,i)=>({id:'m'+(i+1),from:i?p[i].value:min,to:i+1<p.length?p[i+1].value:max,color:q.color}));
+    }else if(s.mode==='smooth'){
+      if(s.lower_alarm.enabled||s.upper_alarm.enabled)return null;
+      const add=(from,to,a,b)=>{
+        if(from===to)return;
+        c.smooth.push({id:'m'+(c.smooth.length+1),from,to,start_color:a,end_color:b});
+      };
+      add(min,p[0].value,p[0].color,p[0].color);
+      for(let i=1;i<p.length;i++)add(p[i-1].value,p[i].value,p[i-1].color,p[i].color);
+      const last=p[p.length-1];add(last.value,max,last.color,last.color);
+    }else return null;
+    // Excess count, zero-width terminal band or overflowing smooth span:
+    // keep the exact existing evaluator rather than silently clip the scale.
+    return intervalRules.normalizeIntervals(c).valid?c:null;
+  };
+  const archiveLegacy=(next,c)=>{
+    if(!hasLegacy(next)||own(c,'legacy_backup'))return null;
+    const backup={};
+    for(const k of legacyKeys)if(own(next,k)){backup[k]=next[k];delete next[k];}
+    c.legacy_backup=backup;next.value_colors=c;
+    return next;
+  };
+  const migrateColors=(next,e,action)=>{
+    if(!e.style.enabled||!hasLegacy(next))return null;
+    if(action==='value_colors.finalize_legacy'){
+      if(!intervalRules.intervalAppearanceActive(e)||!record(next.value_colors))return null;
+      return archiveLegacy(next,next.value_colors);
+    }
+    if(e.value_colors.present||!legacyActive(e))return null;
+    const candidate=migrationCandidate(e);
+    if(action==='value_colors.migrate')return candidate?archiveLegacy(next,candidate):null;
+    // A deliberately requested fresh configuration is NOT a lossless
+    // conversion. Archive the complete original record for undo/recovery.
+    if(action==='value_colors.replace_legacy'&&!candidate)return archiveLegacy(next,emptyColors(e));
+    return null;
+  };
+
   const editIntervals=(next,e,path,value,checked,reading)=>{
     if(!e.style.enabled)return null;
+    if(['value_colors.migrate','value_colors.replace_legacy','value_colors.finalize_legacy'].includes(path))
+      return migrateColors(next,e,path);
+    if(!e.value_colors.present&&legacyActive(e))return null;
     // Do not overwrite an unknown future version or malformed root.
     if(own(next,'value_colors')&&(!record(next.value_colors)||next.value_colors.version!==1))return null;
     const c=next.value_colors??(next.value_colors={version:1,mode:'fixed',fixed_color:e.style.value_color,
@@ -8763,79 +8836,6 @@ const HASSStudioReadoutInspector=(()=>{
         select(p+'.position',t('Położenie komunikatu','Message position'),v.position,[['above',t('Nad','Above')],['below',t('Pod','Below')],['left',t('Z lewej','Left')],['right',t('Z prawej','Right')]])+
         check(p+'.icon',t('Ikona ostrzeżenia','Warning icon'),v.icon)+check(p+'.blink',t('Miganie','Blink'),v.blink));
     };
-    const valueColors=()=>{
-      if(intervals.present&&(!record(raw.value_colors)||raw.value_colors.version!==1))
-        return note(t('Nieobsługiwana konfiguracja kolorów wartości — zachowano zapisane dane.','Unsupported value color configuration — saved data retained.'));
-      const mode=intervals.mode,root='value_colors';
-      let body=select(root+'.mode',t('Tryb kolorystyki','Color mode'),mode,[
-        ['fixed',t('Stały','Fixed')],['step',t('Skokowy','Step')],['smooth',t('Płynny','Smooth')]]);
-      if(mode==='fixed'){
-        body+=colorField(intervals.present?root+'.fixed_color':'style.value_color',t('Kolor','Color'),
-          intervals.present?intervals.fixed_color:e.style.value_color);
-      }else{
-        const u=sourceUnit(reading),ref=intervals.reference_unit;
-        body+=select(root+'.unit_mode',t('Jednostka porównania','Comparison unit'),intervals.unit_mode,[
-          ['auto',t('Automatyczna','Automatic')+' ('+unitLabel(ref??u)+')'],['manual',t('Ręczna','Manual')],['unitless',t('Bez jednostki','Unitless')]]);
-        if(intervals.unit_mode==='manual')body+=input(root+'.reference_unit',t('Jednostka odniesienia','Reference unit'),ref,'text','maxlength="32"')+
-          note(t('Zmiana na zgodną jednostkę przelicza zapisane granice, progi i histerezę obu skal.','Changing to a compatible unit converts saved bounds, thresholds and hysteresis in both scales.'));
-        if(intervals.unit_mode==='auto'&&ref===null&&u!==null&&intervals[mode].length)
-          body+=intervalButton('interval-bind',t('Przypisz wykrytą jednostkę: ','Bind detected unit: ')+unitLabel(u));
-        body+=note(t('Źródło: ','Source: ')+unitLabel(u)+' · '+t('Odniesienie: ','Reference: ')+unitLabel(ref));
-        if(ref===null&&intervals[mode].length)body+=note(t('Ustal jednostkę odniesienia przed aktywacją zakresów.','Bind the reference unit before activating ranges.'));
-        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref)))
-          body+=note(t('Niezgodne jednostki — skala i alarm nie porównują wartości.','Incompatible units — scale and alarm do not compare values.'));
-        const saved=raw.value_colors?.[mode],ranges=intervals[mode],prefix=root+'.'+mode;
-        body+='<strong>'+esc(t('Przedziały','Intervals')+' ('+ranges.length+'/10)')+'</strong>';
-        if(saved!==undefined&&(!Array.isArray(saved)||saved.length>10))
-          body+=note(t('Nieprawidłowa lista. Reset jawnie zastąpi ją pustą listą.','Invalid list. Reset explicitly replaces it with an empty list.'))+
-            intervalButton('interval-reset',t('Zastąp pustą listą','Replace with empty list'));
-        else{
-          body+=ranges.map((r,i)=>{
-            const k=prefix+'.'+i;
-            return section('interval-'+mode+'-'+i,t('Przedział ','Interval ')+(i+1)+' · '+(r.from??'—')+'–'+(r.to??'—'),
-              numberField(k+'.from',t('Od','From'),r.from)+numberField(k+'.to',t('Do','To'),r.to)+
-              (mode==='step'?colorField(k+'.color',t('Kolor','Color'),r.color,false):
-                colorField(k+'.start_color',t('Kolor początkowy','Start color'),r.start_color,false)+
-                colorField(k+'.end_color',t('Kolor końcowy','End color'),r.end_color,false))+
-              intervalAlarmFields(k+'.alarm',r.alarm,mode)+intervalButton('interval-remove',t('Usuń przedział','Remove interval'),i),
-              false,r.alarm.enabled?'ALARM':'');
-          }).join('')+intervalButton('interval-add',t('+ Dodaj przedział','+ Add interval'),null,ranges.length>=10);
-        }
-        body+=note(t('Poza przedziałami: kolor automatyczny. Wspólna granica należy do następnego zakresu.','Outside intervals: automatic color. Shared boundary belongs to the next range.'));
-      }
-      if(intervals.present){
-        const result=intervalRules.evaluateIntervalAlarm(intervals,reading,null,s,lang);
-        const c=color(result.color)&&result.color!=='auto'?result.color:'currentColor';
-        if(reading)body+='<p class="ss-note">'+esc(t('Podgląd (bez pamięci histerezy): ','Preview (without hysteresis memory): '))+
-          '<strong style="color:'+c+'">'+esc(HASSStudioReadoutRenderer.formatValue(reading,lang))+'</strong></p>';
-        if(result.alarm){
-          const a=result.alarm.appearance;
-          body+='<p class="ss-note" style="color:'+(hex(a.color)?a.color:'currentColor')+';font-size:'+a.font_size+'px;font-weight:'+a.weight+'">'+
-            esc((a.icon?'⚠ ':'')+result.alarm.message)+'</p>';
-        }
-        if(!intervals.valid)body+=note(t('Nieprawidłowa konfiguracja przedziałów: ','Invalid interval configuration: ')+intervals.issues.join(', '));
-        body+=note(t('Nowe ustawienia działają w podglądzie; schemat używa jeszcze wcześniejszych reguł.','New settings work in preview; the diagram still uses previous rules.'));
-      }
-      return body;
-    };
-
-    markup+=toggle('style',t('Wygląd','Appearance'),()=>['name','value'].map(k=>{
-      const label=k==='name'?t('Nazwa','Name'):t('Wartość','Value');
-      return '<strong>'+esc(label)+'</strong>'+numberField('style.'+k+'_size',t('Rozmiar','Size'),e.style[k+'_size'],'min="6" max="120" step="any"')+
-        (k==='name'?colorField('style.name_color',t('Kolor','Color'),e.style.name_color):valueColors())+
-        select('style.'+k+'_weight',t('Grubość','Weight'),e.style[k+'_weight'],[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
-        check('style.'+k+'_italic',t('Kursywa','Italic'),e.style[k+'_italic']);
-    }).join('')+select('style.align',t('Wyrównanie','Alignment'),e.style.align,[['left',t('Lewe','Left')],['center',t('Środek','Center')],['right',t('Prawe','Right')]])+
-      select('style.name_placement',t('Położenie nazwy','Name placement'),e.style.name_placement,[['above',t('Nad','Above')],['below',t('Pod','Below')],['beside',t('Obok','Beside')],['hidden',t('Ukryta','Hidden')]]));
-    if(s.kind==='entity')markup+=toggle('test','TEST',()=>{
-      const v=e.test.value,type=v===null?'empty':typeof v==='string'?'text':typeof v;
-      return note(t('Obowiązuje tryb HA/TEST urządzenia.','Uses the device HA/TEST mode.'))+
-        select('test.value_type',t('Typ wartości','Value type'),type,[['empty',t('Brak','Empty')],['number',t('Liczba','Number')],['text',t('Tekst','Text')],['boolean',t('Logiczna','Boolean')]])+
-        (type==='empty'?'':type==='boolean'?select('test.value',t('Wartość','Value'),v,[['true',t('Tak','Yes')],['false',t('Nie','No')]]):
-        input('test.value',t('Wartość','Value'),v,type==='number'?'number':'text',type==='number'?'step="any"':'maxlength="256"'))+
-        input('test.unit',t('Jednostka TEST','TEST unit'),e.test.unit,'text','maxlength="32"');
-    });
-
     const scale=e.color_scale;
     const scaleButton=(key,label,index=null,disabled=false)=>'<button type="button" data-readout-action="'+key+'"'+
       (index===null?'':' data-scale-index="'+index+'"')+(disabled?' disabled':'')+'>'+esc(label)+'</button>';
@@ -8895,21 +8895,121 @@ const HASSStudioReadoutInspector=(()=>{
         }
         if(result.status==='unknown')body+=note(t('Brak zgodnej wartości liczbowej do skali.','No compatible numeric value for the scale.'));
       }
-      if(scale.valid)body+=note(t('Aktywna skala zastępuje wcześniejszy kolor wartości i reguły. Wyłączenie przywraca poprzednie ustawienia.','Active scale replaces the previous value color and rules. Disabling restores previous settings.'));
+      if(intervalRules.intervalAppearanceActive(e))body+=note(t('Zachowana skala poprzedniej wersji — nieaktywna przy nowej kolorystyce.','Previous-version scale retained — inactive while new colors are active.'));
+      else if(scale.valid)body+=note(t('Aktywna skala zastępuje wcześniejszy kolor wartości i reguły. Wyłączenie przywraca poprzednie ustawienia.','Active scale replaces the previous value color and rules. Disabling restores previous settings.'));
       else body+=note(t('Nieprawidłowa skala — dotychczasowe reguły pozostają aktywne.','Invalid scale — previous rules remain active.'));
       return body;
     };
-    if(!intervals.present||scale.enabled)markup+=toggle('color_scale',t('Skala kolorystyczna i alarmy','Color scale and alarms'),scaleBody);
-    if(scale.enabled&&scale.valid&&e.rules.enabled)markup+=note(t('Dotychczasowe reguły są zachowane, lecz zastąpione przez aktywną skalę.','Previous rules are preserved but superseded by the active scale.'));
-    if(!intervals.present||e.rules.enabled)markup+=toggle('rules',t('Ostrzeżenia i alarmy','Warnings and alarms'),()=>note(t('Progi porównują wartość przed zaokrągleniem. Puste progi są nieaktywne.','Thresholds compare unrounded values. Empty thresholds are inactive.'))+
+    const oldRulesBody=()=>note(t('Progi porównują wartość przed zaokrągleniem. Puste progi są nieaktywne.','Thresholds compare unrounded values. Empty thresholds are inactive.'))+
       input('rules.unit',t('Jednostka porównania (pusta = bez jednostki)','Comparison unit (empty = unitless)'),e.rules.unit,'text','maxlength="32"')+
       numberField('rules.hysteresis',t('Histereza','Hysteresis'),e.rules.hysteresis,'min="0" step="any"')+
       colorField('rules.normal_color',t('Kolor normalny','Normal color'),e.rules.normal_color)+
       ['warning','alarm'].map(k=>'<strong>'+esc(k==='warning'?t('Ostrzeżenie','Warning'):t('Alarm','Alarm'))+'</strong>'+
         numberField('rules.'+k+'.low',t('Dolny próg','Low threshold'),e.rules[k].low)+
         numberField('rules.'+k+'.high',t('Górny próg','High threshold'),e.rules[k].high)+
-        colorField('rules.'+k+'.color',t('Kolor','Color'),e.rules[k].color)).join(''));
-    const issues=[...new Set([...e.issues,...(reading?.issues||[])])];
+        colorField('rules.'+k+'.color',t('Kolor','Color'),e.rules[k].color)).join('');
+    const legacyColors=()=>{
+      if(intervalRules.intervalAppearanceActive(e)||!legacyActive(e))return '';
+      let body=note(t('Poprzednie ustawienia nadal działają. Zachowano wszystkie progi, kolory i alarmy.','Previous settings remain active. All thresholds, colors and alarms are retained.'));
+      if(scale.enabled)body+='<strong>'+esc(t('Skala poprzedniej wersji','Previous-version scale'))+'</strong>'+
+        check('color_scale.enabled',t('Włącz','Enable'),true)+scaleBody();
+      if(e.rules.enabled)body+='<strong>'+esc(t('Progi poprzedniej wersji','Previous-version thresholds'))+'</strong>'+
+        check('rules.enabled',t('Włącz','Enable'),true)+oldRulesBody();
+      return section('legacy-colors',t('Zgodność ze starszą konfiguracją','Previous-version colors'),body,false,t('Zachowana','Retained'));
+    };
+
+    const valueColors=()=>{
+      if(intervals.present&&(!record(raw.value_colors)||raw.value_colors.version!==1))
+        return note(t('Nieobsługiwana konfiguracja kolorów wartości — zachowano zapisane dane.','Unsupported value color configuration — saved data retained.'));
+      if(!intervals.present&&legacyActive(e)){
+        const candidate=migrationCandidate(e);
+        return colorField('style.value_color',t('Kolor','Color'),e.style.value_color)+
+          (candidate?note(t('Można przenieść dotychczasową skalę bez zmiany jej działania.','The existing scale can be migrated without changing its behavior.'))+
+            intervalButton('interval-migrate',t('Przenieś do nowego modelu (bez utraty działania)','Migrate to new model (preserve behavior)')):
+            note(t('Dotychczasowych alarmów lub zakresów nie można przenieść automatycznie bez zmiany działania. Możesz zachować je lub świadomie rozpocząć nową konfigurację.','Existing alarms or ranges cannot be converted automatically without changing behavior. Retain them or explicitly start a new configuration.'))+
+            intervalButton('interval-replace-legacy',t('Zastąp kolorem stałym i wyłącz stare alarmy (zachowaj kopię)','Replace with fixed color and disable old alarms (keep backup)')))+legacyColors();
+      }
+      const mode=intervals.mode,root='value_colors';
+      let body=select(root+'.mode',t('Tryb kolorystyki','Color mode'),mode,[
+        ['fixed',t('Stały','Fixed')],['step',t('Skokowy','Step')],['smooth',t('Płynny','Smooth')]]);
+      if(mode==='fixed'){
+        body+=colorField(intervals.present?root+'.fixed_color':'style.value_color',t('Kolor','Color'),
+          intervals.present?intervals.fixed_color:e.style.value_color);
+      }else{
+        const u=sourceUnit(reading),ref=intervals.reference_unit;
+        body+=select(root+'.unit_mode',t('Jednostka porównania','Comparison unit'),intervals.unit_mode,[
+          ['auto',t('Automatyczna','Automatic')+' ('+unitLabel(ref??u)+')'],['manual',t('Ręczna','Manual')],['unitless',t('Bez jednostki','Unitless')]]);
+        if(intervals.unit_mode==='manual')body+=input(root+'.reference_unit',t('Jednostka odniesienia','Reference unit'),ref,'text','maxlength="32"')+
+          note(t('Zmiana na zgodną jednostkę przelicza zapisane granice, progi i histerezę obu skal.','Changing to a compatible unit converts saved bounds, thresholds and hysteresis in both scales.'));
+        if(intervals.unit_mode==='auto'&&ref===null&&u!==null&&intervals[mode].length)
+          body+=intervalButton('interval-bind',t('Przypisz wykrytą jednostkę: ','Bind detected unit: ')+unitLabel(u));
+        body+=note(t('Źródło: ','Source: ')+unitLabel(u)+' · '+t('Odniesienie: ','Reference: ')+unitLabel(ref));
+        if(ref===null&&intervals[mode].length)body+=note(t('Ustal jednostkę odniesienia przed aktywacją zakresów.','Bind the reference unit before activating ranges.'));
+        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref)))
+          body+=note(t('Niezgodne jednostki — skala i alarm nie porównują wartości.','Incompatible units — scale and alarm do not compare values.'));
+        const saved=raw.value_colors?.[mode],ranges=intervals[mode],prefix=root+'.'+mode;
+        body+='<strong>'+esc(t('Przedziały','Intervals')+' ('+ranges.length+'/10)')+'</strong>';
+        if(saved!==undefined&&(!Array.isArray(saved)||saved.length>10))
+          body+=note(t('Nieprawidłowa lista. Reset jawnie zastąpi ją pustą listą.','Invalid list. Reset explicitly replaces it with an empty list.'))+
+            intervalButton('interval-reset',t('Zastąp pustą listą','Replace with empty list'));
+        else{
+          body+=ranges.map((r,i)=>{
+            const k=prefix+'.'+i;
+            return section('interval-'+mode+'-'+i,t('Przedział ','Interval ')+(i+1)+' · '+(r.from??'—')+'–'+(r.to??'—'),
+              numberField(k+'.from',t('Od','From'),r.from)+numberField(k+'.to',t('Do','To'),r.to)+
+              (mode==='step'?colorField(k+'.color',t('Kolor','Color'),r.color,false):
+                colorField(k+'.start_color',t('Kolor początkowy','Start color'),r.start_color,false)+
+                colorField(k+'.end_color',t('Kolor końcowy','End color'),r.end_color,false))+
+              intervalAlarmFields(k+'.alarm',r.alarm,mode)+intervalButton('interval-remove',t('Usuń przedział','Remove interval'),i),
+              false,r.alarm.enabled?'ALARM':'');
+          }).join('')+intervalButton('interval-add',t('+ Dodaj przedział','+ Add interval'),null,ranges.length>=10);
+        }
+        body+=note(t('Poza przedziałami: kolor automatyczny. Wspólna granica należy do następnego zakresu.','Outside intervals: automatic color. Shared boundary belongs to the next range.'));
+      }
+      if(intervals.present){
+        const result=intervalRules.evaluateIntervalAlarm(intervals,reading,null,s,lang);
+        const c=color(result.color)&&result.color!=='auto'?result.color:'currentColor';
+        if(reading)body+='<p class="ss-note">'+esc(t('Podgląd (bez pamięci histerezy): ','Preview (without hysteresis memory): '))+
+          '<strong style="color:'+c+'">'+esc(HASSStudioReadoutRenderer.formatValue(reading,lang))+'</strong></p>';
+        if(result.alarm){
+          const a=result.alarm.appearance;
+          body+='<p class="ss-note" style="color:'+(hex(a.color)?a.color:'currentColor')+';font-size:'+a.font_size+'px;font-weight:'+a.weight+'">'+
+            esc((a.icon?'⚠ ':'')+result.alarm.message)+'</p>';
+        }
+        if(!intervals.valid)body+=note(t('Nieprawidłowa konfiguracja przedziałów: ','Invalid interval configuration: ')+intervals.issues.join(', '));
+        if(!intervals.valid)body+=note(t('Schemat zachowuje poprzednie reguły do czasu poprawienia konfiguracji.','The diagram retains previous rules until the configuration is corrected.'));
+        else if(hasLegacy(raw)){
+          body+=note(t('Nowa kolorystyka jest aktywna. Starsze ustawienia można przenieść do kopii zapasowej, aby nie wracały przy wyłączeniu Wyglądu.','New colors are active. Previous settings can be archived so they do not return when Appearance is disabled.'));
+          if(!own(raw.value_colors,'legacy_backup'))body+=intervalButton('interval-finalize-legacy',t('Zakończ migrację (zachowaj kopię)','Finalize migration (keep backup)'));
+          else body+=note(t('Istnieje już kopia zapasowa; nie zostanie nadpisana.','A backup already exists and will not be overwritten.'));
+        }
+        if(!intervalRules.intervalAppearanceActive(e))body+=legacyColors();
+      }
+      return body;
+    };
+
+    markup+=section('style',t('Wygląd','Appearance'),check('style.enabled',t('Włącz','Enable'),e.style.enabled)+
+      (e.style.enabled?['name','value'].map(k=>{
+      const label=k==='name'?t('Nazwa','Name'):t('Wartość','Value');
+      return '<strong>'+esc(label)+'</strong>'+numberField('style.'+k+'_size',t('Rozmiar','Size'),e.style[k+'_size'],'min="6" max="120" step="any"')+
+        (k==='name'?colorField('style.name_color',t('Kolor','Color'),e.style.name_color):valueColors())+
+        select('style.'+k+'_weight',t('Grubość','Weight'),e.style[k+'_weight'],[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
+        check('style.'+k+'_italic',t('Kursywa','Italic'),e.style[k+'_italic']);
+    }).join('')+select('style.align',t('Wyrównanie','Alignment'),e.style.align,[['left',t('Lewe','Left')],['center',t('Środek','Center')],['right',t('Prawe','Right')]])+
+      select('style.name_placement',t('Położenie nazwy','Name placement'),e.style.name_placement,[['above',t('Nad','Above')],['below',t('Pod','Below')],['beside',t('Obok','Beside')],['hidden',t('Ukryta','Hidden')]]):
+        (legacyActive(e)?note(t('Włącz Wygląd, aby przenieść ustawienia do nowego modelu.','Enable Appearance to migrate settings to the new model.'))+legacyColors():'')),
+      false,e.style.enabled?t('Włączone','Enabled'):t('Wyłączone','Disabled'));
+    if(s.kind==='entity')markup+=toggle('test','TEST',()=>{
+      const v=e.test.value,type=v===null?'empty':typeof v==='string'?'text':typeof v;
+      return note(t('Obowiązuje tryb HA/TEST urządzenia.','Uses the device HA/TEST mode.'))+
+        select('test.value_type',t('Typ wartości','Value type'),type,[['empty',t('Brak','Empty')],['number',t('Liczba','Number')],['text',t('Tekst','Text')],['boolean',t('Logiczna','Boolean')]])+
+        (type==='empty'?'':type==='boolean'?select('test.value',t('Wartość','Value'),v,[['true',t('Tak','Yes')],['false',t('Nie','No')]]):
+        input('test.value',t('Wartość','Value'),v,type==='number'?'number':'text',type==='number'?'step="any"':'maxlength="256"'))+
+        input('test.unit',t('Jednostka TEST','TEST unit'),e.test.unit,'text','maxlength="32"');
+    });
+
+    const issues=[...new Set([...e.issues,...(reading?.issues||[])])].filter(path=>
+      !intervalRules.intervalAppearanceActive(e)||!/^\b(?:rules|color_scale)(?:\.|$)/.test(path));
     if(issues.length)markup+=note(t('Sprawdź ustawienia: ','Check settings: ')+issues.join(', '));
     const blocked=HASSStudioReadoutCopy.compatibility(clipboard.readout,owner);
     const action=(key,label,disabled=false)=>'<button type="button" data-readout-action="'+key+'"'+(disabled?' disabled':'')+'>'+esc(label)+'</button>';
@@ -9909,7 +10009,10 @@ const HASSStudioStateWatch=(()=>{
       const scales=new WeakSet();
       if(Array.isArray(config.studio_layout?.nodes))for(const n of config.studio_layout.nodes)
         if(Array.isArray(n?.readouts))for(const r of n.readouts)
-          if(r?.color_scale&&typeof r.color_scale==='object')scales.add(r.color_scale);
+          for(const key of ['color_scale','value_colors']){
+            const d=r&&Object.getOwnPropertyDescriptor(r,key);
+            if(d?.enumerable&&Object.hasOwn(d,'value')&&d.value&&typeof d.value==='object')scales.add(d.value);
+          }
       const stack=[config.studio_layout],seen=new WeakSet();
       while(stack.length){
         const value=stack.pop();
@@ -9942,9 +10045,16 @@ const HASSStudioStateWatch=(()=>{
     const automatic=a=>a?.enabled===true&&a.message_mode==='auto';
     for(const node of config.studio_layout.nodes)if(Array.isArray(node?.readouts))for(const r of node.readouts){
       const s=r?.color_scale;
-      if(r?.visible===false||r?.source?.kind!=='entity'||!isEntity(r.source.entity_id)||s?.enabled!==true)continue;
-      if(s.mode==='step'&&Array.isArray(s.points)&&s.points.length<=10&&s.points.some(p=>automatic(p?.alarm))||
-         s.mode==='smooth'&&(automatic(s.lower_alarm)||automatic(s.upper_alarm)))ids.add(r.source.entity_id);
+      if(r?.visible===false||r?.source?.kind!=='entity'||!isEntity(r.source.entity_id))continue;
+      const v=r.value_colors;
+      // Conservative legacy fallback while both formats coexist. Only
+      // active-mode bounded arrays participate; no full normalization here.
+      if(r.style?.enabled===true&&v?.version===1&&['step','smooth'].includes(v.mode)&&
+         Array.isArray(v[v.mode])&&v[v.mode].length<=10&&v[v.mode].some(p=>automatic(p?.alarm))){
+        ids.add(r.source.entity_id);continue;
+      }
+      if(s?.enabled===true&&(s.mode==='step'&&Array.isArray(s.points)&&s.points.length<=10&&s.points.some(p=>automatic(p?.alarm))||
+         s.mode==='smooth'&&(automatic(s.lower_alarm)||automatic(s.upper_alarm))))ids.add(r.source.entity_id);
     }
     return ids;
   };
@@ -11467,6 +11577,15 @@ const HASSStudioDesignerController=(()=>{
       if(button?.dataset.readoutAction){
         if(!HASSStudioReadoutInteraction.enabled(this._config)||!selection)return;
         const action=button.dataset.readoutAction,model=get();
+        if(['interval-migrate','interval-replace-legacy','interval-finalize-legacy'].includes(action)&&selection.type==='readout'){
+          if(drag||button.disabled)return;
+          const hit=HASSStudioReadoutInteraction.find(model,selection,true);if(!hit)return;
+          const path='value_colors.'+action.slice(9).replaceAll('-','_');
+          const updated=HASSStudioReadoutInspector.apply(hit.owner,hit.raw,path,'');
+          if(!updated||JSON.stringify(updated)===JSON.stringify(hit.raw))return;
+          hit.owner.readouts=hit.owner.readouts.map(r=>r.id===hit.raw.id?updated:r);
+          commit(model);render();return;
+        }
         if(['interval-add','interval-remove','interval-reset','interval-bind'].includes(action)&&selection.type==='readout'){
           if(drag||button.disabled)return;
           const hit=HASSStudioReadoutInteraction.find(model,selection,true);if(!hit)return;
