@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.116-dev';
+const VERSION = '0.4.119-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.116-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.119-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -6507,9 +6507,11 @@ const HASSStudioReadoutRules=(()=>{
   // 18A.16.6A — next-generation explicit intervals, model only.
   // Separate optional contract from legacy color_scale; renderer migration
   // is deliberately deferred. No writes or automatic unit binding on load.
+  const fixedAlarmDefaults=Object.freeze({enabled:false,trigger:'above',threshold:null,hysteresis:0,
+    color:scaleAlarmDefaults.color,message_mode:'default',message:'',appearance:alarmAppearanceDefaults});
   const intervalDefaults=Object.freeze({
     present:false,version:1,mode:'fixed',fixed_color:'auto',
-    unit_mode:'auto',reference_unit:null,step:Object.freeze([]),smooth:Object.freeze([]),
+    unit_mode:'auto',reference_unit:null,fixed_alarm:fixedAlarmDefaults,step:Object.freeze([]),smooth:Object.freeze([]),
     issues:Object.freeze([]),valid:true,ready:true
   });
   const normalizeIntervals=raw=>{
@@ -6537,6 +6539,29 @@ const HASSStudioReadoutRules=(()=>{
     const reference_unit=get('reference_unit',null,v=>v===null||unit(v));
     if(unit_mode==='manual'&&(reference_unit===null||reference_unit===''))issues.push('value_colors.reference_unit');
     if(unit_mode==='unitless'&&reference_unit!=='')issues.push('value_colors.reference_unit');
+    // One validation contract for fixed and range alarms.
+    const normalizeAlarm=(alarm,ap,from,to,fixed=false)=>{
+      const af=(k,d,v)=>read(alarm,k,d,v,ap+'.'+k);
+      const enabled=af('enabled',false,bool);
+      const trigger=af('trigger',fixed?'above':'range',fixed?choose('above','below'):choose('range','above','below'));
+      const threshold=af('threshold',null,v=>v===null||finite(v));
+      const hysteresis=af('hysteresis',0,v=>finite(v)&&v>=0);
+      if(enabled&&trigger!=='range'&&(threshold===null||!fixed&&(from===null||to===null||threshold<from||threshold>to)))
+        issues.push(ap+'.threshold');
+      if(enabled){
+        const lo=trigger==='above'?threshold:from,hi=trigger==='below'?threshold:to;
+        if(lo!==null&&!finite(lo-hysteresis)||hi!==null&&!finite(hi+hysteresis))issues.push(ap+'.hysteresis');
+      }
+      const appearance=af('appearance',{},object),d=alarmAppearanceDefaults;
+      const pf=(k,v)=>read(appearance,k,d[k],v,ap+'.appearance.'+k);
+      return {enabled,trigger,threshold,hysteresis,color:af('color',scaleAlarmDefaults.color,hex),
+        message_mode:af('message_mode','default',choose('default','auto','custom')),
+        message:af('message','',v=>typeof v==='string'&&v.length<=256),
+        appearance:{color:pf('color',color),font_size:pf('font_size',v=>finite(v)&&v>=6&&v<=120),
+          weight:pf('weight',choose('normal','bold')),position:pf('position',choose('above','below','left','right')),
+          icon:pf('icon',bool),blink:pf('blink',bool)}};
+    };
+    const fixed_alarm=normalizeAlarm(get('fixed_alarm',{},object),'value_colors.fixed_alarm',null,null,true);
     const list=kind=>{
       const path='value_colors.'+kind,a=get(kind,[],Array.isArray),out=[];
       if(a.length>10){issues.push(path+'.count');return out;}
@@ -6550,27 +6575,8 @@ const HASSStudioReadoutRules=(()=>{
         if(from!==null&&to!==null&&(!(from<to)||kind==='smooth'&&!finite(to-from)))issues.push(at+'.range');
         const colors=kind==='step'?{color:f('color','#e5eef5',hex,true)}:
           {start_color:f('start_color','#38bdf8',hex,true),end_color:f('end_color','#f87171',hex,true)};
-        const alarm=f('alarm',{},object),ap=at+'.alarm';
-        const af=(k,d,v)=>read(alarm,k,d,v,ap+'.'+k);
-        const enabled=af('enabled',false,bool);
-        const trigger=kind==='smooth'?af('trigger','range',choose('range','above','below')):'range';
-        const threshold=kind==='smooth'?af('threshold',null,v=>v===null||finite(v)):null;
-        const hysteresis=af('hysteresis',0,v=>finite(v)&&v>=0);
-        if(enabled&&trigger!=='range'&&(threshold===null||from===null||to===null||threshold<from||threshold>to))
-          issues.push(ap+'.threshold');
-        if(enabled&&from!==null&&to!==null){
-          const lo=trigger==='above'?threshold:from,hi=trigger==='below'?threshold:to;
-          if(lo!==null&&!finite(lo-hysteresis)||hi!==null&&!finite(hi+hysteresis))issues.push(ap+'.hysteresis');
-        }
-        const appearance=af('appearance',{},object),d=alarmAppearanceDefaults;
-        const pf=(k,v)=>read(appearance,k,d[k],v,ap+'.appearance.'+k);
-        out.push({id,from,to,...colors,alarm:{enabled,trigger,threshold,hysteresis,
-          color:af('color',scaleAlarmDefaults.color,hex),
-          message_mode:af('message_mode','default',choose('default','auto','custom')),
-          message:af('message','',v=>typeof v==='string'&&v.length<=256),
-          appearance:{color:pf('color',color),font_size:pf('font_size',v=>finite(v)&&v>=6&&v<=120),
-            weight:pf('weight',choose('normal','bold')),position:pf('position',choose('above','below','left','right')),
-            icon:pf('icon',bool),blink:pf('blink',bool)}}});
+        const alarm=normalizeAlarm(f('alarm',{},object),at+'.alarm',from,to);
+        out.push({id,from,to,...colors,alarm});
       }
       // Validate overlap regardless of saved order. Preserve order and IDs
       // for editing; the evaluator can choose the numerically next interval.
@@ -6583,8 +6589,8 @@ const HASSStudioReadoutRules=(()=>{
     };
     const step=list('step'),smooth=list('smooth');
     const valid=issues.length===0;
-    const ready=valid&&(mode==='fixed'||(mode==='step'?step:smooth).length===0||reference_unit!==null);
-    return {present:true,version,mode,fixed_color,unit_mode,reference_unit,step,smooth,issues:[...new Set(issues)],valid,ready};
+    const ready=valid&&((mode==='fixed'?!fixed_alarm.enabled:(mode==='step'?step:smooth).length===0)||reference_unit!==null);
+    return {present:true,version,mode,fixed_color,unit_mode,reference_unit,fixed_alarm,step,smooth,issues:[...new Set(issues)],valid,ready};
   };
   // Explicit editor-time binding helper. Never silently reinterpret existing
   // numeric thresholds when the source or selected comparison unit changes.
@@ -6763,40 +6769,49 @@ const HASSStudioReadoutRules=(()=>{
       active:{alarmId:id,pointIndex:scale.mode==='step'?Number(id.slice(5)):null}};
   };
 
-  // 18A.16.6C — one alarm per readout, scoped to an explicit interval.
+  // 18A.16.6F.1 — one trigger/hysteresis engine for all three modes.
+  // Null bounds represent an unbounded side of a fixed alarm.
   const intervalAlarmBounds=r=>({
     low:r.alarm.trigger==='above'?r.alarm.threshold:r.from,
     high:r.alarm.trigger==='below'?r.alarm.threshold:r.to
   });
+  const alarmContains=(r,v,h=0)=>{
+    const {low,high}=intervalAlarmBounds(r);
+    return (low===null||v>=low-h)&&(high===null||v<=high+h);
+  };
   const evaluateIntervalAlarm=(config,reading,previous=null,source=null,language='pl')=>{
-    const base=evaluateIntervals(config,reading);
-    const inactive={...base,alarm:null,active:null};
-    if(base.status!=='normal'||!finite(base.comparisonValue))return inactive;
-    const v=base.comparisonValue,list=config[config.mode];
-    // Entry is restricted to the currently selected range, including
-    // deterministic ownership of a shared endpoint.
-    const entered=base.intervalIndex===null?null:list[base.intervalIndex];
-    let selected=null;
-    if(entered?.alarm.enabled){
-      const {low,high}=intervalAlarmBounds(entered);
-      if(v>=low&&v<=high)selected=entered;
-    }
-    // A real entry wins over a retained alarm, even across adjacent ranges.
-    // Hysteresis extends only the previous alarm; it never creates an alarm
-    // in a gap or beyond the range from a fresh reading.
-    if(!selected&&previous?.mode===config.mode&&typeof previous.intervalId==='string'){
-      const prior=list.find(r=>r.id===previous.intervalId);
-      if(prior?.alarm.enabled&&prior.alarm.hysteresis>0){
-        const {low,high}=intervalAlarmBounds(prior),h=prior.alarm.hysteresis;
-        if(v>=low-h&&v<=high+h)selected=prior;
+    let base=evaluateIntervals(config,reading);
+    const inactive=()=>({...base,alarm:null,active:null});
+    if(base.status!=='normal')return inactive();
+    const fixed=config.mode==='fixed';
+    if(fixed){
+      if(!config.fixed_alarm.enabled)return inactive();
+      const converted=intervalUnit(config,reading);
+      if(converted.status!=='ready'){
+        const reason=converted.status==='unbound'?'unbound_reference_unit':
+          converted.status==='incompatible'?'incompatible_comparison_unit':'non_numeric_or_missing';
+        base={...base,status:'unknown',reason,issues:converted.status==='unknown'?[]:['value_colors.reference_unit']};
+        return inactive();
       }
+      base={...base,comparisonValue:converted.value,comparisonUnit:converted.unit};
     }
-    if(!selected)return inactive;
+    if(!finite(base.comparisonValue))return inactive();
+    const v=base.comparisonValue;
+    const fixedRange=fixed?{id:'fixed',from:null,to:null,alarm:config.fixed_alarm}:null;
+    const list=fixed?null:config[config.mode];
+    const entered=fixed?fixedRange:base.intervalIndex===null?null:list[base.intervalIndex];
+    let selected=entered?.alarm.enabled&&alarmContains(entered,v)?entered:null;
+    if(!selected&&previous?.mode===config.mode&&typeof previous.intervalId==='string'){
+      const prior=fixed?(previous.intervalId==='fixed'?fixedRange:null):list.find(r=>r.id===previous.intervalId);
+      if(prior?.alarm.enabled&&prior.alarm.hysteresis>0&&alarmContains(prior,v,prior.alarm.hysteresis))selected=prior;
+    }
+    if(!selected)return inactive();
     const a=selected.alarm,direction=a.trigger==='above'?'upper':a.trigger==='below'?'lower':'range';
     const alarm={id:selected.id,direction,message:alarmMessage(a,direction,source,reading,language),
       color:a.color,appearance:{...a.appearance,color:a.appearance.color==='auto'?a.color:a.appearance.color}};
-    // Keep base.intervalId as the actual color range, not the retained alarm.
-    return {...base,status:'alarm',color:a.color,alarm,active:{mode:config.mode,intervalId:selected.id}};
+    // 18A.16.6F.2: an alarm is an independent message, never a value
+    // color override. The compatibility color is used only for the message.
+    return {...base,status:'alarm',alarm,active:{mode:config.mode,intervalId:selected.id}};
   };
 
   const neutral=(status,issues=[],reason=null)=>({status,color:'auto',comparisonValue:null,
@@ -6897,7 +6912,7 @@ const HASSStudioReadoutRules=(()=>{
     // hysteresis from leaking across legacy/scale/interval evaluators.
     const resolveIntervals=(ownerId,raw,reading,effective,language='pl',bindingToken='')=>{
       const config=effective.value_colors,id=raw.id;
-      if(!config?.present||!config.valid||config.mode==='fixed'||!config[config.mode].length){
+      if(!config?.present||!config.valid||(config.mode==='fixed'?!config.fixed_alarm.enabled:!config[config.mode].length)){
         remove(ownerId,id);return evaluateIntervalAlarm(config,reading,null,effective.source,language);
       }
       const old=owners.get(ownerId)?.get(id);
@@ -8471,6 +8486,7 @@ const HASSStudioReadoutInspector=(()=>{
     Number.isFinite(reading.comparisonValue)&&validUnit(reading.comparisonUnit)?reading.comparisonUnit:null;
   const intervalLists=c=>[c.step,c.smooth].filter(Array.isArray);
   const hasRanges=c=>intervalLists(c).some(a=>a.length>0);
+  const hasComparisonSettings=c=>hasRanges(c)||Number.isFinite(c.fixed_alarm?.threshold);
   // Reference changes are atomic for both stored modes. Absolute temperature
   // thresholds convert with offsets; hysteresis converts as a difference.
   // Never relabel a configured range or convert its displayed text.
@@ -8478,25 +8494,29 @@ const HASSStudioReadoutInspector=(()=>{
     const from=c.reference_unit??null,src=sourceUnit(reading),convert=HASSStudioHA.convertUnit;
     if(src!==null&&!Number.isFinite(convert(0,src,u)))return false;
     if(from===u){c.reference_unit=u;return true;}
-    if(from!==null&&hasRanges(c)){
+    if(from!==null&&hasComparisonSettings(c)){
       if(!validUnit(from)||!Number.isFinite(convert(0,from,u)))return false;
       const factor=convert(1,from,u)-convert(0,from,u);
       if(!Number.isFinite(factor)||factor<=0)return false;
+      const convertAlarm=a=>{
+        if(!record(a))return a===undefined;
+        if(a.threshold!=null){
+          if(!Number.isFinite(a.threshold))return false;
+          const v=convert(a.threshold,from,u);
+          if(!Number.isFinite(v))return false;a.threshold=v;
+        }
+        if(own(a,'hysteresis')){
+          const h=a.hysteresis,v=h*factor;
+          if(!Number.isFinite(h)||h<0||!Number.isFinite(v)||h>0&&v===0)return false;
+          a.hysteresis=v;
+        }
+        return true;
+      };
+      if(!convertAlarm(c.fixed_alarm))return false;
       for(const list of intervalLists(c))for(const r of list){
         if(!record(r)||!Number.isFinite(r.from)||!Number.isFinite(r.to))return false;
         r.from=convert(r.from,from,u);r.to=convert(r.to,from,u);
-        if(!Number.isFinite(r.from)||!Number.isFinite(r.to)||r.from>=r.to)return false;
-        if(record(r.alarm)){
-          if(r.alarm.threshold!=null){
-            const v=convert(r.alarm.threshold,from,u);
-            if(!Number.isFinite(v))return false;r.alarm.threshold=v;
-          }
-          if(own(r.alarm,'hysteresis')){
-            const h=r.alarm.hysteresis,v=h*factor;
-            if(!Number.isFinite(h)||h<0||!Number.isFinite(v)||h>0&&v===0)return false;
-            r.alarm.hysteresis=v;
-          }
-        }
+        if(!Number.isFinite(r.from)||!Number.isFinite(r.to)||r.from>=r.to||!convertAlarm(r.alarm))return false;
       }
       c.reference_unit=u;
       return intervalRules.normalizeIntervals(c).valid;
@@ -8542,9 +8562,15 @@ const HASSStudioReadoutInspector=(()=>{
     // keep the exact existing evaluator rather than silently clip the scale.
     return intervalRules.normalizeIntervals(c).valid?c:null;
   };
+  // A F.3 alarm-only archive must not block later archival of legacy groups.
+  // Keep the conservative collision policy for all other existing backups.
+  const legacyBackupAvailable=(raw,c)=>!own(c,'legacy_backup')||
+    record(c.legacy_backup)&&Object.keys(c.legacy_backup).length===1&&
+    own(c.legacy_backup,'alarm_colors')&&record(c.legacy_backup.alarm_colors)&&
+    c.legacy_backup.alarm_colors.version===1&&Array.isArray(c.legacy_backup.alarm_colors.entries);
   const archiveLegacy=(next,c)=>{
-    if(!hasLegacy(next)||own(c,'legacy_backup'))return null;
-    const backup={};
+    if(!hasLegacy(next)||!legacyBackupAvailable(next,c))return null;
+    const backup={...(c.legacy_backup??{})};
     for(const k of legacyKeys)if(own(next,k)){backup[k]=next[k];delete next[k];}
     c.legacy_backup=backup;next.value_colors=c;
     return next;
@@ -8564,8 +8590,89 @@ const HASSStudioReadoutInspector=(()=>{
     return null;
   };
 
+
+  // F.3: explicitly move the old independent alarm color into message
+  // appearance. Keep its exact original value and the former appearance
+  // color (including absence) in a detached, versioned backup. The archive
+  // is never read by the evaluator. Both inactive modes are included.
+  const oldAlarmColors=c=>{
+    const entries=[];
+    if(!record(c))return entries;
+    const add=(mode,owner,key,interval_id=null)=>{
+      const a=owner[key];
+      if(record(a)&&own(a,'color'))entries.push({mode,owner,key,interval_id,alarm:a});
+    };
+    add('fixed',c,'fixed_alarm');
+    for(const mode of ['step','smooth']){
+      const list=c[mode];
+      if(Array.isArray(list)&&list.length<=10)for(const r of list)
+        if(record(r))add(mode,r,'alarm',r.id);
+    }
+    return entries;
+  };
+  const alarmBackupAvailable=c=>!own(c,'legacy_backup')||
+    record(c.legacy_backup)&&!own(c.legacy_backup,'alarm_colors');
+  const normalizeAlarmColors=(next,e)=>{
+    const c=next.value_colors;
+    if(!intervalRules.intervalAppearanceActive(e)||!record(c)||!alarmBackupAvailable(c))return null;
+    const entries=oldAlarmColors(c);
+    if(!entries.length)return null;
+    const originals=entries.map(({mode,interval_id,alarm:a})=>({
+      mode,interval_id,color:a.color,...(record(a.appearance)&&own(a.appearance,'color')?
+        {appearance_color:a.appearance.color}:{})
+    }));
+    for(const {owner,key,alarm:a} of entries){
+      const appearance={...(a.appearance??{})};
+      if(!own(appearance,'color')||appearance.color==='auto')appearance.color=a.color;
+      const updated={...a,appearance};
+      delete updated.color;
+      owner[key]=updated;
+    }
+    if(!intervalRules.normalizeIntervals(c).valid)return null;
+    c.legacy_backup={...(c.legacy_backup??{}),alarm_colors:{version:1,entries:originals}};
+    return next;
+  };
+
+  // A single allowlisted edit path for fixed and interval alarm fields.
+  // Legacy alarm.color stays opaque to editing; it remains a message fallback.
+  const alarmPath=/^(enabled|trigger|threshold|hysteresis|message_mode|message|appearance\.(color|font_size|weight|position|icon|blink))$/;
+  const editAlarm=(c,r,key,value,checked,reading)=>{
+    const fixed=r===null,match=alarmPath.exec(key);
+    if(!match)return false;
+    const owner=fixed?c:r,field=fixed?'fixed_alarm':'alarm';
+    const a=record(owner[field])?owner[field]:(owner[field]={});
+    if(key!=='enabled'&&a.enabled!==true)return false;
+    let at=a,k=key,v=value;
+    if(k==='enabled'){v=checked;if(!boolean(v))return false;}
+    else if(k==='trigger'){
+      if(!choice(v,fixed?['above','below']:['range','above','below']))return false;
+      if(!fixed&&v!=='range'&&!Number.isFinite(a.threshold)&&Number.isFinite(r.from)&&Number.isFinite(r.to))
+        a.threshold=r.from/2+r.to/2;
+    }else if(k==='threshold'){
+      if(!['above','below'].includes(a.trigger??(fixed?'above':'range')))return false;
+      v=numeric(v);if(!Number.isFinite(v))return false;
+      if(fixed&&!hasComparisonSettings(c)&&c.reference_unit==null&&(c.unit_mode??'auto')==='auto'){
+        const u=sourceUnit(reading);if(u!==null)c.reference_unit=u;
+      }
+    }else if(k==='hysteresis'){v=numeric(v);if(!Number.isFinite(v)||v<0)return false;}
+    else if(k==='message_mode'){if(!choice(v,['default','auto','custom']))return false;}
+    else if(k==='message'){if(a.message_mode!=='custom'||!text(v,256))return false;}
+    else if(k.startsWith('appearance.')){
+      if(!record(a.appearance))a.appearance={};
+      at=a.appearance;k=match[2];
+      if(k==='color'){if(!hex(v))return false;}
+      else if(k==='font_size'){v=numeric(v);if(!number(v,6,120))return false;}
+      else if(k==='weight'){if(!choice(v,['normal','bold']))return false;}
+      else if(k==='position'){if(!choice(v,['above','below','left','right']))return false;}
+      else if(k==='icon'||k==='blink'){v=checked;if(!boolean(v))return false;}
+      else return false;
+    }else return false;
+    at[k]=v;return true;
+  };
+
   const editIntervals=(next,e,path,value,checked,reading)=>{
     if(!e.style.enabled)return null;
+    if(path==='value_colors.normalize_alarm_colors')return normalizeAlarmColors(next,e);
     if(['value_colors.migrate','value_colors.replace_legacy','value_colors.finalize_legacy'].includes(path))
       return migrateColors(next,e,path);
     if(!e.value_colors.present&&legacyActive(e))return null;
@@ -8583,7 +8690,11 @@ const HASSStudioReadoutInspector=(()=>{
       if(mode!=='fixed'||!color(value))return null;
       c.fixed_color=value;return finish();
     }
-    if(!['step','smooth'].includes(mode))return null;
+    if(path.startsWith('value_colors.fixed_alarm.')){
+      if(mode!=='fixed')return null;
+      return editAlarm(c,null,path.slice('value_colors.fixed_alarm.'.length),value,checked,reading)?finish():null;
+    }
+    if(mode==='fixed'&&!e.value_colors.fixed_alarm.enabled)return null;
     const unitMode=e.value_colors.unit_mode;
     if(path==='value_colors.unit_mode'){
       if(!choice(value,['auto','manual','unitless']))return null;
@@ -8592,7 +8703,7 @@ const HASSStudioReadoutInspector=(()=>{
         if(!changeReference(c,'',reading))return null;
       }else if(value==='manual'){
         if(c.reference_unit===''){
-          if(hasRanges(c))return null;
+          if(hasComparisonSettings(c))return null;
           c.reference_unit=null;
         }
         if(c.reference_unit==null){
@@ -8611,6 +8722,7 @@ const HASSStudioReadoutInspector=(()=>{
       if(unitMode!=='auto'||c.reference_unit!=null||u===null)return null;
       c.reference_unit=u;return finish();
     }
+    if(mode==='fixed')return null;
     const prefix='value_colors.'+mode+'.';
     if(!path.startsWith(prefix))return null;
     const key=path.slice(prefix.length),list=c[mode];
@@ -8621,7 +8733,7 @@ const HASSStudioReadoutInspector=(()=>{
     if(key==='add'){
       if(list!==undefined&&!Array.isArray(list)||list?.length>=10)return null;
       if(list?.some(r=>!record(r)||!Number.isFinite(r.from)||!Number.isFinite(r.to)||r.from>=r.to))return null;
-      const a=list??(c[mode]=[]),first=!hasRanges(c);
+      const a=list??(c[mode]=[]),first=!hasComparisonSettings(c);
       const from=a.length?Math.max(...a.map(r=>r.to)):0,to=from+10;
       if(!Number.isFinite(to)||to<=from)return null;
       const ids=new Set(a.map(r=>r.id));let n=1;while(ids.has('r'+n))n++;
@@ -8636,35 +8748,11 @@ const HASSStudioReadoutInspector=(()=>{
       if(typeof value!=='string'||!/^[0-9]$/.test(value)||Number(value)>=list.length)return null;
       list.splice(Number(value),1);return finish();
     }
-    const match=/^([0-9])\.(from|to|color|start_color|end_color|alarm\.(enabled|trigger|threshold|hysteresis|color|message_mode|message|appearance\.(color|font_size|weight|position|icon|blink)))$/.exec(key);
+    const match=/^([0-9])\.(from|to|color|start_color|end_color|alarm\.(.+))$/.exec(key);
     if(!match||Number(match[1])>=list.length||!record(list[Number(match[1])]))return null;
     const r=list[Number(match[1])];let at=r,k=match[2],v=value;
     if(k.startsWith('alarm.')){
-      if(!record(r.alarm))r.alarm={};
-      at=r.alarm;k=match[3];
-      if(k!=='enabled'&&at.enabled!==true)return null;
-      if(k==='trigger'){
-        if(mode!=='smooth'||!choice(v,['range','above','below']))return null;
-        if(v!=='range'&&!Number.isFinite(at.threshold)&&Number.isFinite(r.from)&&Number.isFinite(r.to))
-          at.threshold=r.from+(r.to-r.from)/2;
-      }else if(k==='threshold'){
-        if(mode!=='smooth'||!['above','below'].includes(at.trigger))return null;
-        v=numeric(v);if(!Number.isFinite(v))return null;
-      }else if(k==='hysteresis'){v=numeric(v);if(!Number.isFinite(v)||v<0)return null;}
-      else if(k==='enabled'){v=checked;if(!boolean(v))return null;}
-      else if(k==='color'){if(!hex(v))return null;}
-      else if(k==='message_mode'){if(!choice(v,['default','auto','custom']))return null;}
-      else if(k==='message'){if(at.message_mode!=='custom'||!text(v,256))return null;}
-      else if(k.startsWith('appearance.')){
-        if(!record(at.appearance))at.appearance={};
-        at=at.appearance;k=match[4];
-        if(k==='color'){if(!color(v))return null;}
-        else if(k==='font_size'){v=numeric(v);if(!number(v,6,120))return null;}
-        else if(k==='weight'){if(!choice(v,['normal','bold']))return null;}
-        else if(k==='position'){if(!choice(v,['above','below','left','right']))return null;}
-        else if(k==='icon'||k==='blink'){v=checked;if(!boolean(v))return null;}
-        else return null;
-      }else return null;
+      return editAlarm(c,r,match[3],value,checked,reading)?finish():null;
     }else if(k==='from'||k==='to'){
       v=numeric(v);if(!Number.isFinite(v))return null;
     }else if(k==='color'){
@@ -8820,17 +8908,18 @@ const HASSStudioReadoutInspector=(()=>{
     const intervalAlarmFields=(key,a,mode)=>{
       let body=check(key+'.enabled',t('Włącz alarm','Enable alarm'),a.enabled);
       if(!a.enabled)return body;
-      if(mode==='smooth')body+=select(key+'.trigger',t('Warunek alarmu','Alarm trigger'),a.trigger,[
-        ['range',t('Cały przedział','Entire interval')],['above',t('Powyżej lub równo','At or above')],['below',t('Poniżej lub równo','At or below')]])+
-        (a.trigger==='range'?'':numberField(key+'.threshold',t('Próg alarmu','Alarm threshold'),a.threshold));
-      body+=colorField(key+'.color',t('Kolor wartości w alarmie','Alarm value color'),a.color,false)+
-        select(key+'.message_mode',t('Opis alarmu','Alarm description'),a.message_mode,[
+      body+=select(key+'.trigger',t('Warunek alarmu','Alarm trigger'),a.trigger,[
+        ...(mode==='fixed'?[]:[['range',t('Cały przedział','Entire interval')]]),
+        ['above',t('Powyżej lub równo','At or above')],['below',t('Poniżej lub równo','At or below')]])+
+        (a.trigger==='range'?'':numberField(key+'.threshold',t('Próg alarmu','Alarm threshold'),a.threshold,'step="any"'));
+      body+=select(key+'.message_mode',t('Opis alarmu','Alarm description'),a.message_mode,[
           ['default','ALARM'],['auto',t('Automatyczny','Automatic')],['custom',t('Własny','Custom')]])+
         (a.message_mode==='custom'?input(key+'.message',t('Komunikat','Message'),a.message,'text','maxlength="256"'):'')+
-        numberField(key+'.hysteresis',t('Histereza','Hysteresis'),a.hysteresis,'min="0" step="any"');
+        numberField(key+'.hysteresis',t('Histereza','Hysteresis'),a.hysteresis,'min="0" step="any"')+
+        note(t('Histereza określa margines wyłączenia alarmu, nie próg aktywacji.','Hysteresis is the alarm release margin, not the activation threshold.'));
       const p=key+'.appearance',v=a.appearance;
       return body+section('interval-appearance-'+key,t('Wygląd komunikatu','Message appearance'),
-        colorField(p+'.color',t('Kolor komunikatu','Message color'),v.color)+
+        colorField(p+'.color',t('Kolor komunikatu','Message color'),v.color==='auto'?a.color:v.color,false)+
         numberField(p+'.font_size',t('Rozmiar komunikatu','Message size'),v.font_size,'min="6" max="120" step="any"')+
         select(p+'.weight',t('Grubość','Weight'),v.weight,[['normal',t('Normalna','Normal')],['bold',t('Pogrubiona','Bold')]])+
         select(p+'.position',t('Położenie komunikatu','Message position'),v.position,[['above',t('Nad','Above')],['below',t('Pod','Below')],['left',t('Z lewej','Left')],['right',t('Z prawej','Right')]])+
@@ -8918,6 +9007,20 @@ const HASSStudioReadoutInspector=(()=>{
       return section('legacy-colors',t('Zgodność ze starszą konfiguracją','Previous-version colors'),body,false,t('Zachowana','Retained'));
     };
 
+    const unitFields=(root,hasSettings)=>{
+        const u=sourceUnit(reading),ref=intervals.reference_unit;
+        let body=select(root+'.unit_mode',t('Jednostka porównania','Comparison unit'),intervals.unit_mode,[
+          ['auto',t('Automatyczna','Automatic')+' ('+unitLabel(ref??u)+')'],['manual',t('Ręczna','Manual')],['unitless',t('Bez jednostki','Unitless')]]);
+        if(intervals.unit_mode==='manual')body+=input(root+'.reference_unit',t('Jednostka odniesienia','Reference unit'),ref,'text','maxlength="32"')+
+          note(t('Zmiana na zgodną jednostkę przelicza zapisane granice, progi i histerezę wszystkich trybów.','Changing to a compatible unit converts saved bounds, thresholds and hysteresis in all modes.'));
+        if(intervals.unit_mode==='auto'&&ref===null&&u!==null&&hasSettings)
+          body+=intervalButton('interval-bind',t('Przypisz wykrytą jednostkę: ','Bind detected unit: ')+unitLabel(u));
+        body+=note(t('Źródło: ','Source: ')+unitLabel(u)+' · '+t('Odniesienie: ','Reference: ')+unitLabel(ref));
+        if(ref===null&&hasSettings)body+=note(t('Ustal jednostkę odniesienia przed aktywacją progów.','Bind the reference unit before activating thresholds.'));
+        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref)))
+          body+=note(t('Niezgodne jednostki — skala i alarm nie porównują wartości.','Incompatible units — scale and alarm do not compare values.'));
+        return body;
+    };
     const valueColors=()=>{
       if(intervals.present&&(!record(raw.value_colors)||raw.value_colors.version!==1))
         return note(t('Nieobsługiwana konfiguracja kolorów wartości — zachowano zapisane dane.','Unsupported value color configuration — saved data retained.'));
@@ -8935,18 +9038,10 @@ const HASSStudioReadoutInspector=(()=>{
       if(mode==='fixed'){
         body+=colorField(intervals.present?root+'.fixed_color':'style.value_color',t('Kolor','Color'),
           intervals.present?intervals.fixed_color:e.style.value_color);
+        body+=intervalAlarmFields(root+'.fixed_alarm',intervals.fixed_alarm,mode);
+        if(intervals.fixed_alarm.enabled)body+=unitFields(root,intervals.fixed_alarm.threshold!==null);
       }else{
-        const u=sourceUnit(reading),ref=intervals.reference_unit;
-        body+=select(root+'.unit_mode',t('Jednostka porównania','Comparison unit'),intervals.unit_mode,[
-          ['auto',t('Automatyczna','Automatic')+' ('+unitLabel(ref??u)+')'],['manual',t('Ręczna','Manual')],['unitless',t('Bez jednostki','Unitless')]]);
-        if(intervals.unit_mode==='manual')body+=input(root+'.reference_unit',t('Jednostka odniesienia','Reference unit'),ref,'text','maxlength="32"')+
-          note(t('Zmiana na zgodną jednostkę przelicza zapisane granice, progi i histerezę obu skal.','Changing to a compatible unit converts saved bounds, thresholds and hysteresis in both scales.'));
-        if(intervals.unit_mode==='auto'&&ref===null&&u!==null&&intervals[mode].length)
-          body+=intervalButton('interval-bind',t('Przypisz wykrytą jednostkę: ','Bind detected unit: ')+unitLabel(u));
-        body+=note(t('Źródło: ','Source: ')+unitLabel(u)+' · '+t('Odniesienie: ','Reference: ')+unitLabel(ref));
-        if(ref===null&&intervals[mode].length)body+=note(t('Ustal jednostkę odniesienia przed aktywacją zakresów.','Bind the reference unit before activating ranges.'));
-        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref)))
-          body+=note(t('Niezgodne jednostki — skala i alarm nie porównują wartości.','Incompatible units — scale and alarm do not compare values.'));
+        body+=unitFields(root,intervals[mode].length>0);
         const saved=raw.value_colors?.[mode],ranges=intervals[mode],prefix=root+'.'+mode;
         body+='<strong>'+esc(t('Przedziały','Intervals')+' ('+ranges.length+'/10)')+'</strong>';
         if(saved!==undefined&&(!Array.isArray(saved)||saved.length>10))
@@ -8980,8 +9075,14 @@ const HASSStudioReadoutInspector=(()=>{
         if(!intervals.valid)body+=note(t('Schemat zachowuje poprzednie reguły do czasu poprawienia konfiguracji.','The diagram retains previous rules until the configuration is corrected.'));
         else if(hasLegacy(raw)){
           body+=note(t('Nowa kolorystyka jest aktywna. Starsze ustawienia można przenieść do kopii zapasowej, aby nie wracały przy wyłączeniu Wyglądu.','New colors are active. Previous settings can be archived so they do not return when Appearance is disabled.'));
-          if(!own(raw.value_colors,'legacy_backup'))body+=intervalButton('interval-finalize-legacy',t('Zakończ migrację (zachowaj kopię)','Finalize migration (keep backup)'));
+          if(legacyBackupAvailable(raw,raw.value_colors))body+=intervalButton('interval-finalize-legacy',t('Zakończ migrację (zachowaj kopię)','Finalize migration (keep backup)'));
           else body+=note(t('Istnieje już kopia zapasowa; nie zostanie nadpisana.','A backup already exists and will not be overwritten.'));
+        }
+        if(intervals.valid&&oldAlarmColors(raw.value_colors).length){
+          body+=note(t('Zapisane kolory alarmów można przenieść do wyglądu komunikatu bez zmiany jego koloru.','Saved alarm colors can be moved to message appearance without changing its color.'));
+          if(alarmBackupAvailable(raw.value_colors))body+=intervalButton('interval-normalize-alarm-colors',
+            t('Przenieś stare kolory alarmów (zachowaj kopię)','Migrate old alarm colors (keep backup)'));
+          else body+=note(t('Kopia kolorów alarmów już istnieje lub jest nieprawidłowa; nie zostanie nadpisana.','The alarm color backup already exists or is invalid; it will not be overwritten.'));
         }
         if(!intervalRules.intervalAppearanceActive(e))body+=legacyColors();
       }
@@ -10049,8 +10150,8 @@ const HASSStudioStateWatch=(()=>{
       const v=r.value_colors;
       // Conservative legacy fallback while both formats coexist. Only
       // active-mode bounded arrays participate; no full normalization here.
-      if(r.style?.enabled===true&&v?.version===1&&['step','smooth'].includes(v.mode)&&
-         Array.isArray(v[v.mode])&&v[v.mode].length<=10&&v[v.mode].some(p=>automatic(p?.alarm))){
+      if(r.style?.enabled===true&&v?.version===1&&(v.mode==='fixed'?automatic(v.fixed_alarm):
+         ['step','smooth'].includes(v.mode)&&Array.isArray(v[v.mode])&&v[v.mode].length<=10&&v[v.mode].some(p=>automatic(p?.alarm)))){
         ids.add(r.source.entity_id);continue;
       }
       if(s?.enabled===true&&(s.mode==='step'&&Array.isArray(s.points)&&s.points.length<=10&&s.points.some(p=>automatic(p?.alarm))||
@@ -11217,7 +11318,7 @@ const HASSStudioDesignerController=(()=>{
         const model=get(),hit=HASSStudioReadoutInteraction.find(model,selection,true);
         if(!hit)return;
         const field=el.dataset.readoutField;
-        const reading=['value_colors.unit_mode','value_colors.reference_unit'].includes(field)?
+        const reading=['value_colors.unit_mode','value_colors.reference_unit','value_colors.fixed_alarm.threshold'].includes(field)?
           createRenderContext(this._config,this._hass).readouts?.resolve(hit.owner.id,hit.raw):null;
         const updated=HASSStudioReadoutInspector.apply(hit.owner,hit.raw,field,el.value,el.checked,reading);
         if(!updated){el.setCustomValidity?.(pickLang(this._config,this._hass)==='pl'?'Nieprawidłowa wartość':'Invalid value');el.reportValidity?.();return;}
@@ -11577,7 +11678,7 @@ const HASSStudioDesignerController=(()=>{
       if(button?.dataset.readoutAction){
         if(!HASSStudioReadoutInteraction.enabled(this._config)||!selection)return;
         const action=button.dataset.readoutAction,model=get();
-        if(['interval-migrate','interval-replace-legacy','interval-finalize-legacy'].includes(action)&&selection.type==='readout'){
+        if(['interval-migrate','interval-replace-legacy','interval-finalize-legacy','interval-normalize-alarm-colors'].includes(action)&&selection.type==='readout'){
           if(drag||button.disabled)return;
           const hit=HASSStudioReadoutInteraction.find(model,selection,true);if(!hit)return;
           const path='value_colors.'+action.slice(9).replaceAll('-','_');

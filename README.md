@@ -36,12 +36,35 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.116-dev**.
+Installed development build: **0.4.119-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 5886c3f558eb7df71daec5c364d9eb561cbaf572 -->
+<!-- HASS-STUDIO-SOURCE: ccb90f7acceb8b44bdb1aa22acab0c7cbaad4a74 -->
+
+### 0.4.119-dev — od 0.4.116-dev
+
+**Nowe funkcje**
+- unify alarm inspector and preserve value colors during alarms
+- unify fixed and interval alarm validation and hysteresis
+
+**Poprawki**
+- preserve both explicit migration orders without backup collision
+- pass comparison field path into shared alarm inspector
+
+**Pozostałe zmiany**
+- 18A.16.6F.3: archive and normalize legacy alarm message colors explicitly
+
+**Dokumentacja, testy i narzędzia**
+- assert normalized legacy alarm color in both palette inputs
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić wyświetlanie SVG, animacje i połączenia urządzeń.
+
+---
 
 ### 0.4.116-dev — od 0.4.114-dev
 
