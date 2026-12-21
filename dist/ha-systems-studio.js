@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.123-dev';
+const VERSION = '0.4.124-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.123-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.124-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -8210,6 +8210,229 @@ const HASSStudioLayout = (() => {
 })();
 
 
+/* 18A.17E — explicit, per-device migration to optional TEST values.
+ * Review the actual saved data, never the demo defaults of a normalizer.
+ * No renderer, HA state, timers, storage writes or service calls.
+ */
+const HASSStudioTestMigration=(()=>{
+  const ha=HASSStudioHA;
+  const record=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
+  const own=(v,k)=>v!=null&&Object.hasOwn(v,k);
+  // Only JSON data properties may contribute to a migration candidate.
+  const valueAt=(v,path)=>{
+    for(const k of path){
+      const d=v!=null&&typeof v==='object'?Object.getOwnPropertyDescriptor(v,k):null;
+      if(!d?.enumerable||!own(d,'value'))return undefined;
+      v=d.value;
+    }
+    return v;
+  };
+  const supported=node=>['inverter','power_grid','energy_storage','ev_charger','building','radiator','manifold','pump'].includes(node?.type)||
+    node?.type==='boiler'&&['pellet_modern','heatpump','heatpump_modern','electric','electric_modern'].includes(node.variant);
+  const versioned=config=>config?.editor_version===1&&config?.layout_mode==='custom'&&
+    (config.studio_schema_version==null||config.studio_schema_version===1);
+  const nestedTypes=new Set(['inverter','power_grid','energy_storage','ev_charger','building','radiator','manifold']);
+  const number=(lo,hi)=>v=>{
+    if(typeof v!=='number'&&(typeof v!=='string'||!v.trim()))return null;
+    const n=Number(v);
+    return Number.isFinite(n)&&n>=lo&&n<=hi?n:null;
+  };
+  const enumeration=values=>v=>values.includes(v)?v:null;
+  const bool=ha.testBoolean;
+  const binaryGrid=v=>typeof v==='boolean'?(v?1:0):enumeration([0,1])(number(0,1)(v));
+  // Persist only fields owned by the TEST contract. Every replacement uses
+  // literal keys or validated, bounded array indices, never user paths.
+  const replaced=(obj,path,value)=>{
+    if(!path.length)return value;
+    const [key,...rest]=path;
+    const copy=Array.isArray(obj)?obj.slice():{...(record(obj)?obj:{})};
+    copy[key]=replaced(valueAt(obj,[key]),rest,value);
+    return copy;
+  };
+  const rawFor=(config,node)=>{
+    const rows=config?.studio_layout?.nodes;
+    if(!Array.isArray(rows)||!node)return null;
+    const matches=rows.filter(v=>typeof v?.id==='string'&&v.id.slice(0,32)===node.id);
+    return matches.length===1&&matches[0].type===node.type?matches[0]:null;
+  };
+  const plan=(config,node)=>{
+    if(!versioned(config)||!supported(node)||ha.automaticTest(node))return null;
+    const raw=rawFor(config,node);
+    if(!raw||ha.automaticTest(raw))return null;
+    const error=message=>({ok:false,reason:message});
+    if((own(raw,'test_values_version')&&raw.test_values_version!=null)||
+       (own(raw,raw.type)&&raw[raw.type]?.test_values_version!=null))
+      return error('Unsupported TEST schema / Nieobsługiwana wersja TEST.');
+    // Historical panel conversion must precede device TEST review.
+    if(['inverter','ev_charger'].includes(node.type)&&raw.legacy_panel_migrated!==true)
+      return error('Migrate historical readouts first / Najpierw przenieś historyczne odczyty.');
+    const type=node.type,nested=nestedTypes.has(type)&&record(valueAt(raw,[type]));
+    if(nestedTypes.has(type)&&own(raw,type)&&raw[type]!=null&&!nested)
+      return error('Invalid device settings / Nieprawidłowe ustawienia urządzenia.');
+    // These two adapters never use root-level historical settings.
+    const flatLegacy=!['power_grid','radiator'].includes(type);
+    const prefix=nested?[type]:[];
+    const entries=[],writes=[],candidates=[];
+    const field=(path,pl,en,unit,validate,review=true,flag=null)=>{
+      const original=valueAt(raw,path);
+      const value=review?validate(original):null;
+      const key=path.join('.');
+      const candidate=value===null?null:{key,pl,en,unit,value};
+      if(candidate)candidates.push(candidate);
+      entries.push({path,flag,candidate});
+    };
+    const f=(path,pl,en,unit,validate,review=true,flag=null)=>
+      field([...prefix,...path],pl,en,unit,validate,review,flag&&[...prefix,...flag]);
+    const n=(path,pl,en,unit,lo,hi,review=true,flag=null)=>
+      f(path,pl,en,unit,number(lo,hi),review,flag);
+    const container=(path,allowArray=false)=>{
+      const v=valueAt(raw,[...prefix,...path]);
+      if(v==null)return allowArray?[]:{};
+      if(allowArray?Array.isArray(v):record(v))return v;
+      throw new TypeError('Invalid saved TEST container / Nieprawidłowy zapis TEST: '+path.join('.'));
+    };
+    try{
+      // All legacy nodes carried unused example values for other boiler
+      // variants. Clear them too, so a later variant change cannot revive them.
+      const pellet=type==='boiler'&&node.variant==='pellet_modern';
+      const hp=type==='boiler'&&['heatpump','heatpump_modern'].includes(node.variant);
+      const power=type==='pump'||type==='boiler'&&['electric','electric_modern'].includes(node.variant);
+      field(['energy_manual_kw'],'Moc elektryczna','Electrical power','kW',number(0,10000),power);
+      field(['hp_manual_kw'],'Moc pompy ciepła','Heat pump power','kW',number(0,500),hp);
+      field(['hp_manual_fan'],'Wentylator','Fan','%',number(0,100),hp);
+      field(['pellet_manual_temperature'],'Temperatura kotła','Boiler temperature','°C',number(-40,150),pellet);
+      field(['pellet_manual_power'],'Moc palnika','Burner power',node.pellet_manual_power_unit==='kW'?'kW':'%',
+        number(0,node.pellet_manual_power_unit==='kW'?500:100),pellet);
+      field(['pellet_manual_state'],'Stan palnika','Burner state','',enumeration(['off','ignition','burning','embers']),pellet);
+      field(['pellet_manual_feeder'],'Podajnik','Feeder','',bool,pellet);
+      field(['pellet_manual_alarm'],'Alarm kotła','Boiler alarm','',bool,pellet);
+      field(['pellet_level_test'],'Poziom pelletu','Pellet level','%',number(0,100),pellet);
+      if(nestedTypes.has(type)&&(nested||flatLegacy)){
+        if(type==='inverter'){
+          container(['manual']);container(['manual_enabled']);
+          const defs=HASSStudioDeviceParameters.inverter;
+          const inv=(path,flag,def,pl,en,review=true)=>{
+            const validate=def.kind==='number'?number(def.min,def.max):
+              def.kind==='boolean'?bool:enumeration(def.options.filter(v=>v!=='auto'));
+            f(path,pl,en,def.unit,validate,review,flag);
+          };
+          const labels={ac_power:['Moc AC','AC power'],temperature:['Temperatura','Temperature'],
+            status:['Stan falownika','Inverter status'],alarm:['Alarm','Alarm']};
+          for(const [key,def] of Object.entries(defs.core))
+            inv(['manual',key],['manual_enabled',key],def,...labels[key]);
+          const inputs=container(['inputs'],true);
+          for(let i=0;i<inputs.length;i++){
+            if(!record(inputs[i]))throw new TypeError('Invalid saved MPPT / Nieprawidłowe wejście MPPT');
+            container(['inputs',i,'manual']);container(['inputs',i,'manual_enabled']);
+            for(const [key,def] of Object.entries(defs.pv)){
+              const label={voltage:['Napięcie','Voltage'],current:['Prąd','Current'],power:['Moc','Power']}[key];
+              inv(['inputs',i,'manual',key],['inputs',i,'manual_enabled',key],def,
+                'MPPT '+(i+1)+' · '+label[0],'MPPT '+(i+1)+' · '+label[1],i<node.inverter.count);
+            }
+          }
+        }else if(type==='power_grid'){
+          container(['manual']);
+          for(const phase of [1,2,3]){
+            n(['manual','l'+phase+'_v'],'Napięcie L'+phase,'Voltage L'+phase,'V',-10000,10000);
+            n(['manual','l'+phase+'_a'],'Prąd L'+phase,'Current L'+phase,'A',-10000,10000);
+          }
+          n(['manual','frequency'],'Częstotliwość','Frequency','Hz',-10000,10000);
+          n(['manual','power_factor'],'Współczynnik mocy','Power factor','',-10000,10000);
+          for(const [key,pl,en] of [['total_kw','Moc całkowita','Total power'],['import_kw','Import','Import'],['export_kw','Eksport','Export']])
+            n(['manual',key],pl,en,'kW',-10000,10000);
+          for(const [key,pl,en] of [['grid_status','Stan sieci','Grid status'],['voltage_alarm','Alarm napięcia','Voltage alarm'],['phase_loss','Zanik fazy','Phase loss']])
+            f(['manual',key],pl,en,'',binaryGrid);
+        }else if(type==='energy_storage'){
+          container(['manual']);
+          n(['manual','power'],'Moc magazynu','Battery power','kW',-500,500);
+          n(['manual','soc'],'SOC','SOC','%',0,100);
+        }else if(type==='ev_charger'){
+          container(['manual']);
+          n(['manual','power'],'Moc ładowarki','Charger power','kW',-500,500);
+          n(['manual','session_energy'],'Energia sesji','Session energy','kWh',0,100000);
+          f(['manual','status'],'Stan ładowarki','Charger status','',enumeration(['charging','ready','disconnected','fault']));
+          f(['manual','alarm'],'Alarm','Alarm','',bool);
+        }else if(type==='building'){
+          n(['power_kw'],'Pobór budynku','Building demand','kW',node.building.measurement==='net'?-10000:0,10000);
+          n(['remaining_kw'],'Własny pozostały pobór','Remaining own demand','kW',0,10000);
+          n(['daily_kwh'],'Zużycie dzienne','Daily energy','kWh',0,1000000);
+        }else if(type==='radiator'){
+          n(['manual_temperature'],'Temperatura','Temperature','°C',-40,150);
+          n(['manual_open'],'Otwarcie zaworu','Valve opening','%',0,100);
+        }else if(type==='manifold'){
+          const circuits=container(['circuits'],true);
+          for(let i=0;i<circuits.length;i++){
+            if(!record(circuits[i]))throw new TypeError('Invalid saved circuit / Nieprawidłowy zapis obiegu');
+            for(const [key,pl,en,unit,lo,hi] of [
+              ['tempOut','Temperatura zasilania','Supply temperature','°C',-30,120],
+              ['tempReturn','Temperatura powrotu','Return temperature','°C',-30,120],
+              ['flow','Przepływ','Flow','l/min',0,8],['open','Otwarcie','Opening','%',0,100]])
+              n(['circuits',i,key],'Obieg '+(i+1)+' · '+pl,'Circuit '+(i+1)+' · '+en,unit,lo,hi,i<node.manifold.count);
+          }
+        }
+      }
+      // Hidden direct readout TEST flags must not become newly active when
+      // the owner switches modes. Keep the saved payload, disable by default;
+      // review only already enabled, valid legacy records, never add new ones.
+      for(const [i,row] of (node.readouts||[]).entries()){
+        if(row.source.kind!=='entity'||row.test?.enabled!==true)continue;
+        const effective=HASSStudioReadoutModel.effective(row);
+        const t=effective.test;
+        const selected=ha.selectObservation({test:{value:t.value,source:'simulated'},testEnabled:t.enabled});
+        const valid=selected.source==='simulated'&&!effective.issues.includes('test.value')&&
+          !effective.issues.includes('test.unit')&&
+          !(typeof t.value==='string'&&Math.abs(Number(t.value))===Infinity);
+        const candidate=valid?{key:'readout:'+row.id,pl:'Historyczny odczyt: '+(effective.name||row.source.entity_id||row.id),
+          en:'Historical readout: '+(effective.name||row.source.entity_id||row.id),
+          unit:t.unit==='auto'?'':t.unit,value:t.value}:null;
+        if(candidate)candidates.push(candidate);
+        writes.push({path:['readouts',i,'test','enabled'],candidate});
+      }
+    }catch(error){return {ok:false,reason:String(error.message).slice(0,256)};}
+    // Preview binds the reviewed values to the exact device and variant.
+    // It is not persisted; HA changes alone never invalidate it.
+    const token=JSON.stringify([raw.id,type,node.variant,candidates]);
+    return {ok:true,raw,candidates,entries,writes,token,nested};
+  };
+  const preview=(config,node)=>{
+    const p=plan(config,node);
+    return !p||!p.ok?p:{ok:true,candidates:p.candidates,token:p.token};
+  };
+  const prepare=(config,id,token,retained)=>{
+    const fail=reason=>({ok:false,reason});
+    try{
+      if(!versioned(config)||!Array.isArray(retained)||new Set(retained).size!==retained.length)
+        return fail('Invalid migration request / Nieprawidłowe żądanie migracji.');
+      const before=HASSStudioLayout.normalized(config),node=before.nodes.find(v=>v.id===id);
+      const p=plan(config,node);
+      if(!p?.ok)return fail(p?.reason||'Device cannot be migrated / Urządzenie nie wymaga migracji.');
+      if(p.token!==token||retained.some(key=>!p.candidates.some(v=>v.key===key)))
+        return fail('Review changed; reopen migration / Dane zmieniły się; ponów przegląd.');
+      const keep=new Set(retained);
+      let next={...p.raw,test_values_version:1};
+      if(p.nested)next=replaced(next,[node.type,'test_values_version'],1);
+      for(const {path,flag,candidate} of p.entries){
+        const enabled=!!candidate&&keep.has(candidate.key);
+        next=replaced(next,path,enabled?candidate.value:null);
+        if(flag)next=replaced(next,flag,enabled);
+      }
+      for(const {path,candidate} of p.writes)next=replaced(next,path,!!candidate&&keep.has(candidate.key));
+      // Preserve the actual saved layout and every unrelated node/connection,
+      // including unknown properties and old compatibility flags. The normalizer
+      // is a validator, not a bulk rewrite of the user's config.
+      const layout={...config.studio_layout,nodes:config.studio_layout.nodes.map(v=>v===p.raw?next:v)};
+      const after=HASSStudioLayout.normalized({...config,studio_layout:layout});
+      const migrated=after.nodes.find(v=>v.id===id);
+      if(!ha.automaticTest(migrated)||after.nodes.length!==before.nodes.length||
+         after.connections.length!==before.connections.length)
+        return fail('Migration validation failed / Nie udało się zweryfikować migracji.');
+      return {ok:true,layout};
+    }catch(error){return fail(String(error?.message||error).slice(0,256));}
+  };
+  return Object.freeze({preview,prepare});
+})();
+
+
 /* Pure SVG diagram renderer for the Custom designer.
  * Input is normalized layout and read-only HA states; pointer interaction
  * remains in the editor controller. Existing SVG paths/styles are unchanged.
@@ -9394,6 +9617,28 @@ const HASSStudioEditorInspector = (() => {
       const deviceName=selection.type==='connection'?(obj.type==='electric'?'Przewód elektryczny':'Rura'):
         (registry.resolve(obj.type,obj.variant)?.device?.[lang]||L[obj.type]||obj.type);
       const automatic=selection.type==='node'&&HASSStudioHA.automaticTest(obj);
+      if(selection.type==='node'&&!automatic&&editor._config?.editor_version===1&&editor._config?.layout_mode==='custom'){
+        const review=HASSStudioTestMigration.preview(editor._config,obj);
+        const tr=(pl,en)=>lang==='en'?en:pl;
+        if(review)markup+='<details class="ss-section-details" data-section="test-migration"'+
+          (openSections.get('test-migration')===true?' open':'')+'><summary>'+
+          sectionIcon('mdi:swap-horizontal')+'<span>'+esc(tr('Aktualizacja wartości TEST','Update TEST values'))+
+          '</span>'+sectionIcon('mdi:chevron-down')+'</summary><section data-test-migration>'+
+          (!review.ok?'<p role="status">'+esc(review.reason)+'</p>':
+            '<p class="ss-note">'+esc(tr(
+              'Zaznacz wyłącznie wartości, które świadomie chcesz zachować jako TEST. Stare przykłady mogą wyglądać jak własne pomiary. HA będzie miał pierwszeństwo.',
+              'Select only values you deliberately want to keep as TEST. Old examples may resemble your own measurements. HA will take priority.'))+'</p>'+
+            (review.candidates.length?'<div class="ss-readout-list">'+review.candidates.map(item=>
+              '<label class="ss-readout-check"><input type="checkbox" data-test-migration-keep="'+esc(item.key)+'"/> <span style="overflow-wrap:anywhere;min-width:0">'+
+              esc((lang==='en'?item.en:item.pl)+': '+String(item.value)+(item.unit?' '+item.unit:''))+'</span></label>').join('')+'</div>':
+              '<p class="ss-note">'+esc(tr('Brak poprawnych zapisanych wartości do zachowania.','No valid saved values to retain.'))+'</p>')+
+            '<label class="ss-readout-check"><input type="checkbox" data-test-migration-confirm/> <span>'+esc(tr(
+              'Potwierdzam: niezaznaczone wartości TEST zostaną wyłączone lub wyczyszczone. Zmianę mogę cofnąć przed zapisaniem karty.',
+              'I confirm: unselected TEST values will be disabled or cleared. I can undo this before saving the card.'))+'</span></label>'+
+            '<button type="button" data-test-migration-apply="'+esc(review.token)+'">'+
+            esc(tr('Zaktualizuj to urządzenie','Update this device'))+'</button>'+
+            '<p data-test-migration-status role="status" aria-live="polite"></p>')+'</section></details>';
+      }
       const automaticNote='<p class="ss-note">'+esc(lang==='en'?
         'HA first. TEST is optional (including zero); leave it blank to disable it. Calculations are used if available.':
         'Najpierw HA. TEST jest opcjonalny (również 0); puste pole go wyłącza. Gdy można, brak danych uzupełniają obliczenia.')+'</p>';
@@ -11825,6 +12070,20 @@ const HASSStudioDesignerController=(()=>{
     });
     listen(properties,'click',event=>{
       const button=event.target.closest('button');
+      if(button?.hasAttribute('data-test-migration-apply')){
+        if(!this._studioStandalone||drag||selection?.type!=='node')return;
+        const section=button.closest('[data-test-migration]');
+        if(!section)return;
+        const status=section.querySelector('[data-test-migration-status]');
+        if(!section.querySelector('[data-test-migration-confirm]')?.checked){
+          if(status)status.textContent=pickLang(this._config,this._hass)==='en'?'Confirm the review first.':'Najpierw potwierdź przegląd wartości.';
+          return;
+        }
+        const retained=[...section.querySelectorAll('[data-test-migration-keep]:checked')].map(el=>el.dataset.testMigrationKeep);
+        const result=HASSStudioTestMigration.prepare(this._config,selection.id,button.dataset.testMigrationApply,retained);
+        if(!result.ok){if(status)status.textContent=result.reason;return;}
+        commit(result.layout);render();return;
+      }
       if(selection?.type==='readout'&&button?.hasAttribute('data-color-pick')){
         if(!HASSStudioReadoutInteraction.enabled(this._config)||drag)return;
         const key=button.dataset.colorPick,value=button.dataset.colorValue;
