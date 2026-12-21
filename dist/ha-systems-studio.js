@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.120-dev';
+const VERSION = '0.4.121-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.120-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.121-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -1072,8 +1072,26 @@ const HASSStudioHA = (() => {
     const value = String(entity(h, id)?.state ?? '').trim().toLowerCase();
     return ['on', 'open', 'active', 'running', 'heating', ...extraStates].includes(value);
   };
+  // Select already validated observations, never infer an activation flag or
+  // a numeric value from a saved default. Each device adapter remains
+  // responsible for its own units, ranges, and (where applicable) topology.
+  // Passing existing observations through preserves their metadata/provenance.
+  const missingTexts=new Set(['','unknown','unavailable','none','null','nan','infinity','+infinity','-infinity']);
+  const hasValue=value=>typeof value==='number'?Number.isFinite(value):
+    typeof value==='boolean'||typeof value==='string'&&!missingTexts.has(value.trim().toLowerCase());
+  const calculatedSources=new Set(['calculated','calculated_ha','calculated_test','estimated']);
+  const validObservation=(candidate,source)=>candidate?.source===source&&
+    candidate.known!==false&&hasValue(candidate.value);
+  const selectObservation=({measured=null,test=null,testEnabled=false,calculations=[]}={})=>{
+    if(validObservation(measured,'measured'))return measured;
+    if(testEnabled===true&&validObservation(test,'simulated'))return test;
+    if(Array.isArray(calculations))for(const candidate of calculations)
+      if(calculatedSources.has(candidate?.source)&&validObservation(candidate,candidate.source))return candidate;
+    return {value:null,source:'missing'};
+  };
   // A single effective active-power reading is shared by device SVGs and the
-  // network balance. Explicit manual mode wins even over a valid HA zero.
+  // network balance. Legacy explicit manual mode still selects TEST only;
+  // the unified selector receives the eligible candidates, never the mode.
   const powerInput=(node,h,id,test,legacy='live',signed=false)=>{
     const mode=['auto','ha','test'].includes(node?.energy_mode)?node.energy_mode:
       node?.energy_fallback_enabled===true?'auto':
@@ -1081,13 +1099,14 @@ const HASSStudioHA = (() => {
       legacy==='manual'?'test':'ha';
     const measured=powerReading(h,id,node?.energy_power_unit||'auto',signed);
     const manual=typeof test==='number'&&Number.isFinite(test)&&(signed||test>=0)?test:null;
-    if(mode==='test')return {kw:manual,source:manual===null?'missing':'simulated'};
-    if(measured!==null)return {kw:measured,source:'measured'};
     const fallback=(mode==='auto'||node?.energy_mode==null)&&
       node?.energy_fallback_enabled===true;
-    return {kw:fallback?manual:null,source:fallback&&manual!==null?'simulated':'missing'};
+    const selected=selectObservation({
+      measured:mode==='test'?null:{value:measured,source:'measured'},
+      test:{value:manual,source:'simulated'},testEnabled:mode==='test'||fallback});
+    return {kw:selected.value,source:selected.source};
   };
-  return Object.freeze({ entity, reading, readingFromState, temperature, powerReading, powerKw, percentage, active, powerInput, clampCoercive, clampOptional, clampOptionalNumber, round6, escapeMarkup, validLegacyEntity, entityId, wirePowerKw, convertUnit });
+  return Object.freeze({ entity, reading, readingFromState, temperature, powerReading, powerKw, percentage, active, powerInput, selectObservation, clampCoercive, clampOptional, clampOptionalNumber, round6, escapeMarkup, validLegacyEntity, entityId, wirePowerKw, convertUnit });
 })();
 
 
@@ -3316,11 +3335,12 @@ const HASSStudioInverterReadings=(()=>{
  const choose=(node,live,backup)=>{
    const forceTest=node?.energy_mode==='test'||
      (node?.energy_mode==null&&node?.inverter?.mode==='manual');
-   if(forceTest)return {value:backup,source:backup===null||backup===undefined?'missing':'simulated'};
-   if(live!==null&&live!==undefined)return {value:live,source:'measured'};
-   if(node?.energy_mode==='auto'&&node?.energy_fallback_enabled===true)
-     return {value:backup,source:backup===null||backup===undefined?'missing':'simulated'};
-   return {value:null,source:'missing'};
+   // Preserve the saved legacy mode during the staged migration. The shared
+   // selector always prioritizes eligible HA over explicitly enabled TEST.
+   return HASSStudioHA.selectObservation({
+     measured:forceTest?null:{value:live,source:'measured'},
+     test:{value:backup,source:'simulated'},
+     testEnabled:forceTest||node?.energy_mode==='auto'&&node?.energy_fallback_enabled===true});
  };
  // One source policy for grid-tied and hybrid inverters. Device kind and DC
  // conversion must not change the observed/manual AC measurement provenance.
@@ -3366,24 +3386,21 @@ const HASSStudioInverterReadings=(()=>{
      test[key]=allowTEST&&q.manual_enabled?.[key]===true&&
        typeof q.manual?.[key]==='number'&&Number.isFinite(q.manual[key])&&q.manual[key]>=0?
        q.manual[key]:null;
-   const selected=key=>mode==='test'?{value:test[key],source:test[key]===null?'missing':'simulated'}:
-     live[key]!==null?{value:live[key],source:'measured'}:
-     allowTEST&&test[key]!==null?{value:test[key],source:'simulated'}:
-       {value:null,source:'missing'};
+   const selected=key=>HASSStudioHA.selectObservation({
+     measured:{value:live[key],source:'measured'},
+     test:{value:test[key],source:'simulated'},testEnabled:allowTEST});
    const voltage=selected('voltage'),current=selected('current');
    const haComputed=live.voltage!==null&&live.current!==null?live.voltage*live.current:null;
    const testComputed=test.voltage!==null&&test.current!==null?test.voltage*test.current:null;
    const valid=v=>v!==null&&Number.isFinite(v)&&v>=0&&v<=50000;
    // Direct P wins. Calculated P requires a complete pair with one provenance.
-   const candidates=mode==='test'?
-     [[test.power,'simulated',false],[testComputed,'calculated_test',true]]:
-     mode==='ha'?
-       [[live.power,'measured',false],[haComputed,'calculated_ha',true]]:
-       [[live.power,'measured',false],[test.power,'simulated',false],
-        [haComputed,'calculated_ha',true],[testComputed,'calculated_test',true]];
-   let watts=null,source='missing',calculated=false;
-   for(const [value,origin,derived] of candidates)
-     if(valid(value)){watts=value;source=origin;calculated=derived;break;}
+   const candidate=(value,source)=>({value:valid(value)?value:null,source});
+   const power=HASSStudioHA.selectObservation({
+     measured:candidate(live.power,'measured'),
+     test:candidate(test.power,'simulated'),testEnabled:allowTEST,
+     calculations:[candidate(haComputed,'calculated_ha'),candidate(testComputed,'calculated_test')]});
+   const watts=power.value,source=power.source,
+     calculated=source==='calculated_ha'||source==='calculated_test';
    // Sensor sampling can differ; this is a warning, not an automatic replacement.
    let warning=null;
    if(watts!==null&&!calculated){
@@ -7337,8 +7354,15 @@ const HASSStudioReadoutResolver=(()=>{
         const live=entity(s.entity_id),mode=directMode(node);
         const test=config.test.enabled?typed(config.test.value,config.test.unit==='auto'?'':config.test.unit,
           'simulated',live.name):missing(live.name,live.unit);
-        observed=mode==='test'?test:live.known?live:
-          mode==='auto'&&node.energy_fallback_enabled===true?test:live;
+        const allowTest=mode==='test'||mode==='auto'&&node.energy_fallback_enabled===true;
+        const selected=ha.selectObservation({measured:mode==='test'?null:live,
+          test,testEnabled:allowTest&&config.test.enabled===true});
+        // Keep the legacy diagnostic/name/unit of an unavailable observation;
+        // selection must never replace it with a synthetic known value.
+        const unavailable=allowTest?test:live;
+        observed=selected.source==='missing'?(unavailable.known?
+          missing(unavailable.name,unavailable.unit,unavailable.kind,unavailable.reason||'missing_value'):
+          unavailable):selected;
       }
       const issues=[...config.issues],name=config.name||observed.name;
       let value=observed.value,unit=observed.unit;
