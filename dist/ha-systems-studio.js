@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.121-dev';
+const VERSION = '0.4.123-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.121-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.123-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -1015,6 +1015,14 @@ const HASSStudioHA = (() => {
       Math.max(min,Math.min(max,Number(value))):fallback;
   const clampOptionalNumber=(value,min,max,fallback)=>
     typeof value==='boolean'?fallback:clampOptional(value,min,max,fallback);
+  // New device TEST fields distinguish explicit zero from absent data.
+  // Never coerce null, whitespace, booleans or structured configuration values.
+  const testNumber=(value,min,max)=>{
+    if(typeof value!=='number'&&(typeof value!=='string'||!value.trim()))return null;
+    const n=Number(value);
+    return Number.isFinite(n)?Math.max(min,Math.min(max,n)):null;
+  };
+  const testBoolean=value=>typeof value==='boolean'?value:null;
   const round6=value=>Math.round(value*1e6)/1e6;
   // Historical layout identifiers used the case-insensitive upstream rule.
   const validLegacyEntity=value=>typeof value==='string'&&/^[a-z_]+\.[a-z0-9_]+$/i.test(value);
@@ -1089,6 +1097,13 @@ const HASSStudioHA = (() => {
       if(calculatedSources.has(candidate?.source)&&validObservation(candidate,candidate.source))return candidate;
     return {value:null,source:'missing'};
   };
+  // Only reviewed device configurations opt into automatic source selection.
+  // Never infer opt-in from legacy modes or populated examples.
+  const automaticTest=(node,config=null)=>node?.test_values_version===1||
+    config?.test_values_version===1||node?.[node?.type]?.test_values_version===1;
+  const deviceObservation=(live,test,calculations=[])=>selectObservation({
+    measured:{value:live,source:'measured'},test:{value:test,source:'simulated'},
+    testEnabled:true,calculations});
   // A single effective active-power reading is shared by device SVGs and the
   // network balance. Legacy explicit manual mode still selects TEST only;
   // the unified selector receives the eligible candidates, never the mode.
@@ -1099,6 +1114,10 @@ const HASSStudioHA = (() => {
       legacy==='manual'?'test':'ha';
     const measured=powerReading(h,id,node?.energy_power_unit||'auto',signed);
     const manual=typeof test==='number'&&Number.isFinite(test)&&(signed||test>=0)?test:null;
+    if(automaticTest(node)){
+      const selected=deviceObservation(measured,manual);
+      return {kw:selected.value,source:selected.source};
+    }
     const fallback=(mode==='auto'||node?.energy_mode==null)&&
       node?.energy_fallback_enabled===true;
     const selected=selectObservation({
@@ -1106,7 +1125,7 @@ const HASSStudioHA = (() => {
       test:{value:manual,source:'simulated'},testEnabled:mode==='test'||fallback});
     return {kw:selected.value,source:selected.source};
   };
-  return Object.freeze({ entity, reading, readingFromState, temperature, powerReading, powerKw, percentage, active, powerInput, selectObservation, clampCoercive, clampOptional, clampOptionalNumber, round6, escapeMarkup, validLegacyEntity, entityId, wirePowerKw, convertUnit });
+  return Object.freeze({ entity, reading, readingFromState, temperature, powerReading, powerKw, percentage, active, powerInput, selectObservation, automaticTest, deviceObservation, clampCoercive, clampOptional, clampOptionalNumber, testNumber, testBoolean, round6, escapeMarkup, validLegacyEntity, entityId, wirePowerKw, convertUnit });
 })();
 
 
@@ -2116,28 +2135,51 @@ const HASSStudioPellet = (() => {
     if(['off','false','0','inactive','closed','idle','normal','ok','clear'].includes(value))return false;
     return null;
   };
+  const automaticReadings=(node,hass)=>{
+    const ha=HASSStudioHA,choose=ha.deviceObservation,num=ha.testNumber;
+    const temp=choose(HASSStudioSolidFuel.temperature(hass,node.entity),num(node.pellet_manual_temperature,-40,150));
+    const measuredPower=powerReading(hass,node.pellet_burner_power_entity);
+    const unit=node.pellet_manual_power_unit==='kW'?'kW':'%';
+    const p=choose(measuredPower?.value,num(node.pellet_manual_power,0,unit==='%'?100:500));
+    const power=p.value===null?null:{value:p.value,unit:p.source==='measured'?measuredPower.unit:unit};
+    const manualState=['off','ignition','burning','embers'].includes(node.pellet_manual_state)?node.pellet_manual_state:null;
+    const state=choose(stateReading(hass,node.burner_entity),manualState,
+      [{value:power===null?null:power.value>0?'burning':'off',source:'calculated'}]);
+    const alarm=choose(booleanReading(hass,node.pellet_alarm_entity),ha.testBoolean(node.pellet_manual_alarm));
+    const feeder=choose(booleanReading(hass,node.pellet_feeder_entity),ha.testBoolean(node.pellet_manual_feeder));
+    const level=choose(ha.percentage(hass,node.pellet_level_entity),num(node.pellet_level_test,0,100));
+    return {test:[temp,p,state,alarm,feeder,level].some(v=>v.source==='simulated'),
+      temp:temp.value,power,state:state.value??'off',known:state.value!==null,
+      alarm:alarm.value,feeder:feeder.value,level:level.value,
+      unassigned:!node.pellet_level_entity&&level.value===null};
+  };
   const readings=(node,hass)=>{
-    const test=node.pellet_test_mode===true;
-    const temp=test?clamp(node.pellet_manual_temperature,-40,150,65):
+    if(HASSStudioHA.automaticTest(node))return automaticReadings(node,hass);
+    const test=node.pellet_test_mode===true,emptyTest=node.test_values_version===1;
+    const manualNumber=(value,min,max,legacy)=>emptyTest?
+      HASSStudioHA.testNumber(value,min,max):clamp(value,min,max,legacy);
+    const temp=test?manualNumber(node.pellet_manual_temperature,-40,150,65):
       HASSStudioSolidFuel.temperature(hass,node.entity);
     const unit=node.pellet_manual_power_unit==='kW'?'kW':'%';
-    const power=test?{value:clamp(node.pellet_manual_power,0,unit==='%'?100:500,65),unit}:
+    const manualPower=test?manualNumber(node.pellet_manual_power,0,unit==='%'?100:500,65):null;
+    const power=test?(manualPower===null?null:{value:manualPower,unit}):
       powerReading(hass,node.pellet_burner_power_entity);
     const measured=test?null:stateReading(hass,node.burner_entity);
     const forced=!test&&['burning','embers','off'].includes(node.solid_state)?node.solid_state:null;
     let state;
-    if(test)state=['off','ignition','burning','embers'].includes(node.pellet_manual_state)?
-      node.pellet_manual_state:'burning';
+    const manualState=['off','ignition','burning','embers'].includes(node.pellet_manual_state)?
+      node.pellet_manual_state:emptyTest?null:'burning';
+    if(test)state=manualState??(power&&power.value>0?'burning':'off');
     else if(forced)state=forced;
     else if(measured)state=measured;
     else if(power)state=power.value>0?'burning':'off';
     else if(node.burner_entity||node.pellet_burner_power_entity)state='off';
     else state=HASSStudioSolidFuel.resolveState(node,hass); // Legacy visual fallback only.
-    const known=test||!!forced||!!measured||power!==null;
-    const alarm=test?node.pellet_manual_alarm===true:booleanReading(hass,node.pellet_alarm_entity)===true;
-    const feeder=test?node.pellet_manual_feeder===true:booleanReading(hass,node.pellet_feeder_entity);
+    const known=(test&&manualState!==null)||!!forced||!!measured||power!==null;
+    const alarm=test?(emptyTest?HASSStudioHA.testBoolean(node.pellet_manual_alarm):node.pellet_manual_alarm===true):booleanReading(hass,node.pellet_alarm_entity)===true;
+    const feeder=test?(emptyTest?HASSStudioHA.testBoolean(node.pellet_manual_feeder):node.pellet_manual_feeder===true):booleanReading(hass,node.pellet_feeder_entity);
     const manualLevel=test||node.pellet_level_manual===true;
-    const level=manualLevel?clamp(node.pellet_level_test,0,100,80):
+    const level=manualLevel?manualNumber(node.pellet_level_test,0,100,80):
       HASSStudioHA.percentage(hass,node.pellet_level_entity);
     const unassigned=!manualLevel&&!node.pellet_level_entity;
     return {test,temp,power,state,known,alarm,feeder,level,unassigned};
@@ -2227,17 +2269,22 @@ const HASSStudioHeatPump = (()=>{
     const base={x:21.76,y:-50.68,width:173.12,height:121.28,labelY:91.5};
     const cx=108.32,cy=9.96;
     // The TEST badge sits below the body and must scale with it.
-    const hasTestBadge=n?.hp_test_mode===true;
+    const hasTestBadge=HASSStudioHA.automaticTest(n)?
+      HASSStudioHA.testNumber(n.hp_manual_kw,0,500)!==null||HASSStudioHA.testNumber(n.hp_manual_fan,0,100)!==null:n?.hp_test_mode===true;
     return {x:cx+(base.x-cx)*sx,y:cy+(base.y-cy)*sy,
       width:base.width*sx,height:(hasTestBadge?92-base.y:base.height)*sy,
       labelY:cy+((hasTestBadge?109.5:base.labelY)-cy)*sy,centerX:cx,centerY:cy,sx,sy};
   };
   const render=(node,hass,history=false)=>{
-    const manual=node.energy_mode==='test'||(node.energy_mode==null&&node.hp_test_mode===true);
-    const kw=HASSStudioHA.powerInput(node,hass,node.hp_power_entity,node.hp_manual_kw,
-      node.hp_test_mode?'manual':'live').kw;
-    const fanPct=manual?clamp(node.hp_manual_fan,0,100,0):null;
-    const speed=manual?{percent:fanPct,label:Math.round(fanPct)+'%',unit:'%'}:fan(hass,node.hp_fan_entity,node.hp_max_rpm);
+    const automatic=HASSStudioHA.automaticTest(node),legacyManual=node.energy_mode==='test'||(node.energy_mode==null&&node.hp_test_mode===true);
+    const observed=HASSStudioHA.powerInput(node,hass,node.hp_power_entity,node.hp_manual_kw,
+      node.hp_test_mode?'manual':'live'),kw=observed.kw;
+    const liveFan=automatic||!legacyManual?fan(hass,node.hp_fan_entity,node.hp_max_rpm):null;
+    const fanPct=automatic?HASSStudioHA.testNumber(node.hp_manual_fan,0,100):legacyManual?clamp(node.hp_manual_fan,0,100,0):null;
+    const fanObs=automatic?HASSStudioHA.deviceObservation(liveFan?.percent,fanPct):null;
+    const testFan=fanPct===null?null:{percent:fanPct,label:Math.round(fanPct)+'%',unit:'%'};
+    const speed=automatic?(fanObs.source==='measured'?liveFan:testFan):legacyManual?testFan:liveFan;
+    const manual=automatic?observed.source==='simulated'||fanObs.source==='simulated':legacyManual;
     const pct=speed?.percent??0, powered=pct>0;
     const kwLabel=kw===null?'—':(kw>=10?kw.toFixed(1):kw.toFixed(2))+' kW';
     const percentLabel=speed===null?'—':speed.label;
@@ -2356,7 +2403,8 @@ const HASSStudioElectricBoiler=(()=>{
   const load=(h,node)=>{
     if(node.electric_load_entity){
       const r=read(h,node.electric_load_entity);
-      return r&&['','%','percent'].includes(r.unit)&&r.value>=0&&r.value<=100?r.value:null;
+      const measured=r&&['','%','percent'].includes(r.unit)&&r.value>=0&&r.value<=100?r.value:null;
+      if(measured!==null||!HASSStudioHA.automaticTest(node))return measured;
     }
     const kw=HASSStudioHA.powerInput(node,h,node.electric_power_entity,
       node.energy_manual_kw,'live').kw;
@@ -2410,9 +2458,9 @@ const HASSStudioElectricBoiler=(()=>{
   };
   const TICKS=ticks();
   const render=(node,h,history=false)=>{
-    const kw=power(h,node.electric_power_entity);
+    const kw=HASSStudioHA.automaticTest(node)?HASSStudioHA.powerInput(node,h,node.electric_power_entity,node.energy_manual_kw,'live').kw:power(h,node.electric_power_entity);
     const t=temperature(h,node.entity);
-    const percent=node.energy_mode==='test'&&kw!==null?
+    const percent=!HASSStudioHA.automaticTest(node)&&node.energy_mode==='test'&&kw!==null?
       clamp(kw/clamp(node.electric_max_kw,.1,100,8)*100,0,100,0):load(h,node);
     const glow=clamp(node.electric_glow,0,100,60)/100;
     const active=percent!==null&&percent>0;
@@ -2544,24 +2592,31 @@ const HASSStudioPowerGrid=(()=>{
  const esc=value=>HASSStudioHA.escapeMarkup(value,'&apos;',true);
  const FIELDS=['l1_v','l1_a','l2_v','l2_a','l3_v','l3_a','total_kw','import_kw','export_kw','frequency','power_factor'];
  const EXTRAS=['total_kw','import_kw','export_kw','frequency','power_factor','grid_status','voltage_alarm','phase_loss'];
- const defaults=()=>({variant:'classic',theme:'auto',panel_position:'right',panel_x:0,panel_y:0,panel_scale:.7,
+ const defaults=(emptyTest=false)=>({...(emptyTest===true?{test_values_version:1}:{}),variant:'classic',theme:'auto',panel_position:'right',panel_x:0,panel_y:0,panel_scale:.7,
   show_panel:true,show_v:true,show_a:true,show_l1:true,show_l2:true,show_l3:true,
-  show_extras:[],mode:'live',entities:{},manual:{l1_v:231.8,l1_a:4.2,l2_v:229.7,l2_a:3.8,l3_v:233.5,l3_a:5.1,
+  show_extras:[],mode:'live',entities:{},manual:emptyTest===true?Object.fromEntries([...FIELDS,'grid_status','voltage_alarm','phase_loss'].map(k=>[k,null])):{l1_v:231.8,l1_a:4.2,l2_v:229.7,l2_a:3.8,l3_v:233.5,l3_a:5.1,
   total_kw:null,import_kw:null,export_kw:null,frequency:49.98,power_factor:0.98,grid_status:1,voltage_alarm:0,phase_loss:0},
   min_voltage:207,max_voltage:253});
  const normalize=(node)=>{
-  const d=defaults(),raw=node?.power_grid||{},entities=raw.entities||{},manual=raw.manual||{};
-  return {...d,...raw,variant:['modern','classic'].includes(node?.variant)?node.variant:(raw.variant==='modern'?'modern':'classic'),
+  const raw=node?.power_grid||{},emptyTest=node?.test_values_version===1||raw.test_values_version===1,d=defaults(emptyTest),entities=raw.entities||{},manual=raw.manual||{};
+  return {...d,...raw,...(emptyTest?{test_values_version:1}:{}),variant:['modern','classic'].includes(node?.variant)?node.variant:(raw.variant==='modern'?'modern':'classic'),
    theme:['auto','light','dark'].includes(raw.theme)?raw.theme:'auto',
    panel_position:['left','right','bottom'].includes(raw.panel_position)?raw.panel_position:'right',
    panel_x:num(raw.panel_x,-250,250,0),panel_y:num(raw.panel_y,-250,250,0),panel_scale:HASSStudioReadoutScale.factor(raw.panel_scale,.7),
    min_voltage:num(raw.min_voltage,0,350,207),max_voltage:num(raw.max_voltage,0,400,253),
    mode:raw.mode==='manual'?'manual':'live',
    entities:Object.fromEntries([...FIELDS,'grid_status','voltage_alarm','phase_loss'].map(k=>[k,typeof entities[k]==='string'?entities[k]:''])),
-   manual:Object.fromEntries([...FIELDS,'grid_status','voltage_alarm','phase_loss'].map(k=>[k,num(manual[k],-10000,10000,d.manual[k])])),
+   manual:Object.fromEntries([...FIELDS,'grid_status','voltage_alarm','phase_loss'].map(k=>[k,emptyTest?HASSStudioHA.testNumber(manual[k],-10000,10000):num(manual[k],-10000,10000,d.manual[k])])),
    show_extras:['frequency'].filter(k=>Array.isArray(raw.show_extras)&&raw.show_extras.includes(k))};
  };
  const reading=(key,conf,hass)=>{
+  if(HASSStudioHA.automaticTest(conf)){
+    const id=conf.entities[key],r=HASSStudioHA.reading(hass,id);
+    const unit=key.endsWith('_v')?'V':key.endsWith('_a')?'A':key==='frequency'?'Hz':null;
+    const live=key.endsWith('_kw')?HASSStudioHA.powerReading(hass,id,conf.energy_power_unit||'auto',true):
+      r&&(unit?['',unit].includes(r.unit):['','%','1'].includes(r.unit))?r.value:null;
+    return HASSStudioHA.deviceObservation(live,conf.manual[key]).value;
+  }
   if(conf.energy_mode==='test'||conf.energy_mode==null&&conf.mode==='manual')return conf.manual[key];
   const id=conf.entities[key];
   if(!id||!/^[-\w]+\.[-\w]+$/.test(id))return conf.energy_mode==='auto'&&conf.fallback?conf.manual[key]:null;
@@ -2581,13 +2636,14 @@ const HASSStudioPowerGrid=(()=>{
   return n;
  };
  const status=(key,c,h)=>{
-  if(c.mode==='manual')return c.manual[key]===null?null:Boolean(c.manual[key]);
+  const automatic=HASSStudioHA.automaticTest(c);
+  if(!automatic&&c.mode==='manual')return c.manual[key]===null?null:Boolean(c.manual[key]);
   const id=c.entities[key],s=h?.states?.[id]?.state;
-  if(!id||s==null||['unknown','unavailable'].includes(String(s).toLowerCase()))return null;
-  const v=String(s).toLowerCase();
-  if(['on','true','1','active','alarm','problem'].includes(v))return true;
-  if(['off','false','0','inactive','normal','ok'].includes(v))return false;
-  return null;
+  const v=id?String(s??'').toLowerCase():'';
+  const live=['on','true','1','active','alarm','problem'].includes(v)?true:
+    ['off','false','0','inactive','normal','ok'].includes(v)?false:null;
+  return automatic?HASSStudioHA.deviceObservation(live,
+    c.manual[key]===0?false:c.manual[key]===1?true:null).value:live;
  };
  const resolve=(node,hass)=>{
   const c={...normalize(node),energy_mode:node?.energy_mode||null,
@@ -2666,19 +2722,22 @@ if(typeof module!=='undefined'&&module.exports)module.exports=HASSStudioPowerGri
 /* Radiator renderer: user-supplied SVG, HA sensors, independent proportional screen scale. */
 const HASSStudioRadiator=(()=>{
  const clamp=(...args)=>HASSStudioHA.clampOptional(...args);
- const defaults=()=>({display:true,display_scale:1,mode:'live',mirror_horizontal:false,temperature_entity:'',valve_entity:'',manual_temperature:55,manual_open:42,glow:62});
+ const defaults=(emptyTest=false)=>({...(emptyTest===true?{test_values_version:1}:{}),display:true,display_scale:1,mode:'live',mirror_horizontal:false,temperature_entity:'',valve_entity:'',manual_temperature:emptyTest===true?null:55,manual_open:emptyTest===true?null:42,glow:62});
  const normalize=node=>{
-  const o=node?.radiator||{},d=defaults();
-  return {...d,...o,display:o.display!==false,display_scale:HASSStudioReadoutScale.factor(o.display_scale),
+  const o=node?.radiator||{},emptyTest=node?.test_values_version===1||o.test_values_version===1,d=defaults(emptyTest);
+  return {...d,...o,...(emptyTest?{test_values_version:1}:{}),display:o.display!==false,display_scale:HASSStudioReadoutScale.factor(o.display_scale),
    mode:o.mode==='manual'?'manual':'live',mirror_horizontal:o.mirror_horizontal===true,temperature_entity:typeof o.temperature_entity==='string'?o.temperature_entity:'',
    valve_entity:typeof o.valve_entity==='string'?o.valve_entity:'',
-   manual_temperature:clamp(o.manual_temperature,-40,150,55),manual_open:clamp(o.manual_open,0,100,42),
+   manual_temperature:emptyTest?HASSStudioHA.testNumber(o.manual_temperature,-40,150):clamp(o.manual_temperature,-40,150,55),
+   manual_open:emptyTest?HASSStudioHA.testNumber(o.manual_open,0,100):clamp(o.manual_open,0,100,42),
    glow:clamp(o.glow,0,100,62)};
  };
  const data=(node,hass)=>{
   const c=normalize(node);
-  const temp=c.mode==='manual'?c.manual_temperature:HASSStudioHA.temperature(hass,c.temperature_entity);
-  const open=c.mode==='manual'?c.manual_open:HASSStudioHA.percentage(hass,c.valve_entity);
+  const automatic=HASSStudioHA.automaticTest(node,c);
+  const tempHA=HASSStudioHA.temperature(hass,c.temperature_entity),openHA=HASSStudioHA.percentage(hass,c.valve_entity);
+  const temp=automatic?HASSStudioHA.deviceObservation(tempHA,c.manual_temperature).value:c.mode==='manual'?c.manual_temperature:tempHA;
+  const open=automatic?HASSStudioHA.deviceObservation(openHA,c.manual_open).value:c.mode==='manual'?c.manual_open:openHA;
   return {c,temp,open};
  };
  const valveStatus=open=>open===null?{label:'—',color:'#a7bbc8'}:
@@ -2738,12 +2797,14 @@ const HASSStudioManifold=(()=>{
   const MAX_CIRCUITS=40;
   const number=(...args)=>HASSStudioHA.clampOptional(...args);
   const f=(v,d=1)=>v===null?'—':Number(v).toFixed(d);
-  const defaultCircuit=i=>({
+  const defaultCircuit=(i,emptyTest=false)=>({
     id:'circuit-'+(i+1),display:true,actuator:true,display_scale:1,
-    tempOut:36+(i%3)*.7,tempReturn:28+(i%4)*.4,
-    flow:Math.max(.2,1.6+((i%5)-2)*.15),open:65
+    tempOut:emptyTest===true?null:36+(i%3)*.7,tempReturn:emptyTest===true?null:28+(i%4)*.4,
+    flow:emptyTest===true?null:Math.max(.2,1.6+((i%5)-2)*.15),open:emptyTest===true?null:65
   });
-  const normalize=raw=>{
+  const normalize=node=>{
+    const raw=node?.manifold||node;
+    const emptyTest=node?.test_values_version===1||raw?.test_values_version===1;
     const count=Math.round(number(raw?.count,1,MAX_CIRCUITS,5));
     const pitch=number(raw?.pitch,165,400,260);
     const mode=raw?.actuatorMode==='common'?'common':'individual';
@@ -2751,12 +2812,12 @@ const HASSStudioManifold=(()=>{
     const maximumPanelScale=Math.max(0,...Array.from({length:count},(_,i)=>HASSStudioReadoutScale.factor(values[i]?.display_scale)));
     const sharedScale=HASSStudioReadoutScale.factor(raw?.display_scale);
     const effectivePitch=Math.max(pitch,150*Math.min(1.5,maximumPanelScale*sharedScale)+36);
-    return {count,pitch:effectivePitch,requestedPitch:pitch,actuatorMode:mode,display_scale:HASSStudioReadoutScale.factor(raw?.display_scale),mode:raw?.mode==='manual'?'manual':'live',circuits:Array.from({length:count},(_,i)=>{
-      const fallback=defaultCircuit(i),v=values[i]||{};
+    return {...(emptyTest?{test_values_version:1}:{}),count,pitch:effectivePitch,requestedPitch:pitch,actuatorMode:mode,display_scale:HASSStudioReadoutScale.factor(raw?.display_scale),mode:raw?.mode==='manual'?'manual':'live',circuits:Array.from({length:count},(_,i)=>{
+      const fallback=defaultCircuit(i,emptyTest),v=values[i]||{};
+      const test=(key,min,max)=>emptyTest?HASSStudioHA.testNumber(v[key],min,max):v[key]===null?null:number(v[key],min,max,fallback[key]);
       return {id:fallback.id,display:v.display!==false,actuator:v.actuator!==false,display_scale:HASSStudioReadoutScale.factor(v.display_scale),
-        tempOut:v.tempOut===null?null:number(v.tempOut,-30,120,fallback.tempOut),
-        tempReturn:v.tempReturn===null?null:number(v.tempReturn,-30,120,fallback.tempReturn),
-        flow:v.flow===null?null:number(v.flow,0,8,fallback.flow),open:v.open===null?null:number(v.open,0,100,fallback.open),
+        tempOut:test('tempOut',-30,120),tempReturn:test('tempReturn',-30,120),
+        flow:test('flow',0,8),open:test('open',0,100),
         entities:Object.fromEntries(['tempOut','tempReturn','flow','open'].map(k=>[k,typeof v.entities?.[k]==='string'?v.entities[k]:'']))};
     })};
   };
@@ -2846,9 +2907,9 @@ const HASSStudioManifold=(()=>{
       '<g transform="translate('+(box.width/2)+' 0)">'+title+'</g></svg>';
   };
 
-  const defaults=()=>({count:5,pitch:260,actuatorMode:'individual',display_scale:1,mode:'live',circuits:[]});
+  const defaults=(emptyTest=false)=>({...(emptyTest===true?{test_values_version:1}:{}),count:5,pitch:260,actuatorMode:'individual',display_scale:1,mode:'live',circuits:[]});
   const resolve=(node,h)=>{
-    const config=normalize(node?.manifold||node);
+    const config=normalize(node);
     const read=(entity,key)=>{
       const value=HASSStudioHA.reading(h,entity);
       if(!value)return null;
@@ -2859,8 +2920,15 @@ const HASSStudioManifold=(()=>{
     };
     return {...config,circuits:config.circuits.map(c=>{
       const out={...c};
-      if(config.mode==='live')for(const k of ['tempOut','tempReturn','flow','open'])
-        out[k]=read(c.entities[k],k);
+      const automatic=HASSStudioHA.automaticTest(node,config);
+      if(automatic||config.mode==='live')for(const k of ['tempOut','tempReturn','flow','open']){
+        const live=read(c.entities[k],k);
+        // The configured TEST slider's range is not a limit on a real
+        // flow/temperature measurement. Only valve percentages have a
+        // physically bounded domain; a negative flow is not usable here.
+        const usable=live!==null&&(k==='open'?live>=0&&live<=100:k==='flow'?live>=0:true);
+        out[k]=automatic?HASSStudioHA.deviceObservation(usable?live:null,c[k]).value:live;
+      }
       return out;
     })};
   };
@@ -2875,7 +2943,7 @@ const HASSStudioManifold=(()=>{
       HASSStudioSvg.namespaceIds(fragment,unique)+'</svg>';
   };
   const layoutGeometry=node=>{
-    const c=normalize(node?.manifold||node),g=geometry(c);
+    const c=normalize(node),g=geometry(c);
     const width=g.width*.3;
     return {x:0,y:0,width,height:215,centerX:width/2,labelY:229,readingY:244};
   };
@@ -3279,7 +3347,7 @@ const HASSStudioDeviceParameters=(()=>{
  ]);
  const entity=value=>HASSStudioHA.entityId(value);
  const entities=(definitions,raw)=>Object.fromEntries(Object.keys(definitions).map(k=>[k,entity(raw?.[k])]));
- const manualDefaults=definitions=>Object.fromEntries(Object.keys(definitions).map(k=>[k,definitions[k].testDefault]));
+ const manualDefaults=(definitions,emptyTest=false)=>Object.fromEntries(Object.keys(definitions).map(k=>[k,emptyTest===true?null:definitions[k].testDefault]));
  // Canonical manual value validation; keep legacy defaults and stored keys.
  // Never infer whether TEST is active from a placeholder or normalized value.
  const manualValue=(definition,value,fallback=definition.testDefault)=>{
@@ -3294,10 +3362,16 @@ const HASSStudioDeviceParameters=(()=>{
    throw new Error('Unsupported inverter parameter kind: '+definition.kind);
  };
  // Default examples are placeholders, not active TEST readings.
- const inputDefaults=i=>({name:'PV'+(i+1),visible:i<3,required:false,
-   entities:entities(pv),manual:manualDefaults(pv),
+ const optionalManualValue=(definition,value)=>{
+   if(definition.kind==='number')return HASSStudioHA.testNumber(value,definition.min,definition.max);
+   if(definition.kind==='boolean')return HASSStudioHA.testBoolean(value);
+   if(definition.kind==='enum')return definition.options.includes(value)?value:null;
+   throw new Error('Unsupported inverter parameter kind: '+definition.kind);
+ };
+ const inputDefaults=(i,emptyTest=false)=>({name:'PV'+(i+1),visible:i<3,required:false,
+   entities:entities(pv),manual:manualDefaults(pv,emptyTest),
    manual_enabled:{voltage:false,current:false,power:false}});
- const inverter=Object.freeze({core,pv,entity,entities,manualDefaults,manualValue,inputDefaults,
+ const inverter=Object.freeze({core,pv,entity,entities,manualDefaults,manualValue,optionalManualValue,inputDefaults,
   coreKeys:Object.freeze(Object.keys(core)),pvKeys:Object.freeze(Object.keys(pv))});
  return Object.freeze({inverter});
 })();
@@ -3333,6 +3407,7 @@ const HASSStudioInverterReadings=(()=>{
    return null;
  };
  const choose=(node,live,backup)=>{
+   if(HASSStudioHA.automaticTest(node,node?.inverter))return HASSStudioHA.deviceObservation(live,backup);
    const forceTest=node?.energy_mode==='test'||
      (node?.energy_mode==null&&node?.inverter?.mode==='manual');
    // Preserve the saved legacy mode during the staged migration. The shared
@@ -3360,11 +3435,12 @@ const HASSStudioInverterReadings=(()=>{
    const test=(c.manual_enabled?.ac_power===true||legacyManual)&&
      typeof manual==='number'&&Number.isFinite(manual)&&Math.abs(manual)<=500?
        manual:null;
-   const selected=choose({energy_mode:mode,
-     energy_fallback_enabled:node?.energy_fallback_enabled===true},live,test);
+   const selected=HASSStudioHA.automaticTest(node,c)?HASSStudioHA.deviceObservation(live,test):
+     choose({energy_mode:mode,energy_fallback_enabled:node?.energy_fallback_enabled===true},live,test);
    return {kw:selected.value,source:selected.source};
  };
  const pvMode=(node,c)=>{
+   if(HASSStudioHA.automaticTest(node,c))return 'auto';
    if(['auto','ha','test'].includes(node?.energy_mode))return node.energy_mode;
    if(node?.energy_fallback_enabled===true)return 'auto';
    if(node?.energy_fallback_enabled===false)return 'ha';
@@ -3372,7 +3448,7 @@ const HASSStudioInverterReadings=(()=>{
  };
  const pvInput=(node,h,c,q)=>{
    const mode=pvMode(node,c),allowHA=mode!=='test',
-     allowTEST=mode==='test'||mode==='auto'&&node?.energy_fallback_enabled===true;
+     allowTEST=HASSStudioHA.automaticTest(node,c)||mode==='test'||mode==='auto'&&node?.energy_fallback_enabled===true;
    const live={
      voltage:allowHA?measured(h,q.entities.voltage,['V',''],0,2000):null,
      current:allowHA?measured(h,q.entities.current,['A',''],0,200):null
@@ -3426,16 +3502,20 @@ const HASSStudioInverterReadings=(()=>{
        power:source,derived:calculated}};
  };
  const resolve=(node,h,c)=>{
-   const manual=node?.energy_mode==='test'||(node?.energy_mode==null&&c.mode==='manual');
+   const automatic=HASSStudioHA.automaticTest(node,c);
+   const chooseReading=(live,test)=>automatic?HASSStudioHA.deviceObservation(live,test):choose(node,live,test);
    const ac=power(node,h,c);
-   const temperature=choose(node,
+   const temperature=chooseReading(
      measured(h,c.entities.temperature,['°C','C',''],-40,150),
      c.manual_enabled?.temperature===true?c.manual.temperature:null);
-   const alarm=choose(node,alarmState(h,c.entities.alarm),
+   const alarm=chooseReading(alarmState(h,c.entities.alarm),
      c.manual_enabled?.alarm===true?(c.manual.alarm?'alarm':'ok'):null);
-   const status=choose(node,statusState(h,c.entities.status),
-     c.manual_enabled?.status===true?c.manual.status:null);
+   const status=chooseReading(statusState(h,c.entities.status),
+     c.manual_enabled?.status===true&&(!automatic||c.manual.status!=='auto')?c.manual.status:null);
    const inputs=c.inputs.map(q=>pvInput(node,h,c,q));
+   const manual=automatic?[ac.source,temperature.source,alarm.source,status.source,
+      ...inputs.flatMap(q=>Object.values(q.provenance))].some(s=>s==='simulated'||s==='calculated_test'):
+      node?.energy_mode==='test'||(node?.energy_mode==null&&c.mode==='manual');
    return {power:ac.kw,temperature:temperature.value,alarm:alarm.value,
      status:status.value,
      // Compatibility field; callers should prefer "status" and "sources.status".
@@ -3456,7 +3536,7 @@ const HASSStudioInverter=(()=>{
  const clamp=(...args)=>HASSStudioHA.clampOptional(...args);
  const entity=value=>HASSStudioHA.entityId(value);
  const parameters=HASSStudioDeviceParameters.inverter;
- const defaultInput=i=>parameters.inputDefaults(i);
+ const defaultInput=(i,emptyTest=false)=>parameters.inputDefaults(i,emptyTest);
  // All native AC/PV telemetry belongs in "Dane urządzenia"; extra rows are custom only.
  const defaultRow=()=>({key:'custom',input:0,entity:'',label:'',
    unit:'auto',decimals:1,manual_value:''});
@@ -3601,15 +3681,19 @@ const HASSStudioInverter=(()=>{
    // Old snapshots are interpreted, never written back in the old format.
    return raw.hybrid&&typeof raw.hybrid==='object'?normalizeHybrid(raw.hybrid):undefined;
  };
- const defaults=()=>({kind:'grid_tied',mode:'live',count:2,display_scale:1,show_extra:false,extra_position:'right',extra_scale:1,
+ const defaults=(emptyTest=false)=>({...(emptyTest===true?{test_values_version:1}:{}),kind:'grid_tied',mode:'live',count:2,display_scale:1,show_extra:false,extra_position:'right',extra_scale:1,
    panel_title:'Parametry falownika',panel_rows:[],
    rated_kw:10,production_threshold_w:10,positive_power:true,export_allowed:true,entities:parameters.entities(parameters.core),
-   manual:{...parameters.manualDefaults(parameters.core),ac_power:null},
+   manual:{...parameters.manualDefaults(parameters.core,emptyTest),ac_power:null},
    manual_enabled:{ac_power:false,temperature:false,status:false,alarm:false},inputs:[]});
  const normalize=node=>{
-   const raw=node?.inverter||node||{},d=defaults(),count=Math.round(clamp(raw.count,1,MAX_INPUTS,2)),
+   const raw=node?.inverter||node||{},emptyTest=node?.test_values_version===1||raw.test_values_version===1,d=defaults(emptyTest),count=Math.round(clamp(raw.count,1,MAX_INPUTS,2)),
       {hybrid:oldHybrid,...savedRaw}=raw,hybrid=runtimeHybrid(raw,node);
-   return {...d,...savedRaw,kind:kind(node),conversion:conversion(node),
+   const coreManual=emptyTest?Object.fromEntries(parameters.coreKeys.map(k=>[k,
+     parameters.optionalManualValue(parameters.core[k],raw.manual?.[k])])):null;
+   const enabled=(values,flags)=>Object.fromEntries(Object.keys(values).map(k=>
+     [k,flags?.[k]===true&&values[k]!==null]));
+   return {...d,...savedRaw,...(emptyTest?{test_values_version:1}:{}),kind:kind(node),conversion:conversion(node),
      mode:raw.mode==='manual'?'manual':'live',count,
     display_scale:HASSStudioReadoutScale.factor(raw.display_scale),
     extra_scale:HASSStudioReadoutScale.factor(raw.extra_scale),
@@ -3620,22 +3704,22 @@ const HASSStudioInverter=(()=>{
     panel_title:String(raw.panel_title??'Parametry falownika').slice(0,46),
     panel_rows:panelRows(raw,node),
     entities:parameters.entities(parameters.core,raw.entities),
-    manual_enabled:legacy.manualEnabled(raw,node),
+    manual_enabled:emptyTest?enabled(coreManual,raw.manual_enabled):legacy.manualEnabled(raw,node),
     ac_input_unit:['auto','W','kW','MW'].includes(raw.ac_input_unit)?raw.ac_input_unit:'auto',
-    manual:{ac_power:parameters.manualValue(parameters.core.ac_power,raw.manual?.ac_power,null),
+    manual:emptyTest?coreManual:{ac_power:parameters.manualValue(parameters.core.ac_power,raw.manual?.ac_power,null),
        temperature:parameters.manualValue(parameters.core.temperature,raw.manual?.temperature),
        status:parameters.manualValue(parameters.core.status,raw.manual?.status),
        alarm:parameters.manualValue(parameters.core.alarm,raw.manual?.alarm)},
     inputs:Array.from({length:count},(_,i)=>{
-      const original=raw.inputs?.[i]||{},d=defaultInput(i);
+      const original=raw.inputs?.[i]||{},d=defaultInput(i,emptyTest);
       // Legacy saved numbers without flags remain active; new defaults are not.
       const keys=['voltage','current','power'];
-      const manualEnabled=legacy.pvEnabled(original);
+      const values=Object.fromEntries(keys.map(k=>[k,emptyTest?parameters.optionalManualValue(parameters.pv[k],original.manual?.[k]):original.manual?.[k]===null?null:clamp(original.manual?.[k],0,50000,d.manual[k])]));
+      const manualEnabled=emptyTest?enabled(values,original.manual_enabled):legacy.pvEnabled(original);
       return {name:String(original.name??d.name).slice(0,12),
         visible:original.visible!==false,required:original.required===true,
         entities:parameters.entities(parameters.pv,original.entities),
-        manual:Object.fromEntries(keys.map(k=>[k,original.manual?.[k]===null?null:
-          clamp(original.manual?.[k],0,50000,d.manual[k])])),
+        manual:values,
         manual_enabled:manualEnabled};
     }),...(hybrid?{hybrid}:{})};
  };
@@ -3761,7 +3845,12 @@ const HASSStudioInverter=(()=>{
  const readingFor=(row,d,h)=>{
    let value=null,unit='';
    // Normalization discards native-metric panel keys; only custom HA/TEST rows remain.
-   if(d.manual)value=row.manual_value;
+   if(d.c.test_values_version===1){
+     const state=HASSStudioHA.entity(h,row.entity);
+     const selected=HASSStudioHA.deviceObservation(state?.state,row.manual_value);
+     value=selected.value;
+     unit=selected.source==='measured'?String(state?.attributes?.unit_of_measurement??'').slice(0,12):'';
+   }else if(d.manual)value=row.manual_value;
    else{
      const state=HASSStudioHA.entity(h,row.entity);
      value=state?.state??null;
@@ -3887,13 +3976,14 @@ const HASSStudioEnergyStorage=(()=>{
   const cleanPort=x=>typeof x==='string'&&/^[A-Za-z0-9_-]{1,32}$/.test(x)?x:'';
   const limit=x=>x===null||x===undefined||x===''?null:
     Number.isFinite(Number(x))&&Number(x)>=0&&Number(x)<=500?Number(x):null;
-  const defaults=()=>({...DEFAULTS,entities:Object.fromEntries(FIELDS.map(k=>[k,''])),manual:{soc:75,power:null}});
+  const defaults=(emptyTest=false)=>({...DEFAULTS,...(emptyTest===true?{test_values_version:1}:{}),entities:Object.fromEntries(FIELDS.map(k=>[k,''])),manual:{soc:emptyTest===true?null:75,power:null}});
   const normalize=node=>{
-    const src=node?.energy_storage||node||{},d=defaults();
-    const c={...d,...src,mode:src.mode==='manual'?'manual':'live',
+    const src=node?.energy_storage||node||{},emptyTest=node?.test_values_version===1||src.test_values_version===1,d=defaults(emptyTest);
+    const c={...d,...src,...(emptyTest?{test_values_version:1}:{}),mode:src.mode==='manual'?'manual':'live',
       display_scale:HASSStudioReadoutScale.factor(src.display_scale),
       entities:Object.fromEntries(FIELDS.map(k=>[k,cleanEntity(src.entities?.[k])])),
-      manual:{soc:clamp(src.manual?.soc,0,100,75),power:clamp(src.manual?.power,-500,500,null)},
+      manual:{soc:emptyTest?HASSStudioHA.testNumber(src.manual?.soc,0,100):clamp(src.manual?.soc,0,100,75),
+        power:emptyTest?HASSStudioHA.testNumber(src.manual?.power,-500,500):clamp(src.manual?.power,-500,500,null)},
       coupling:['ac','dc'].includes(src.coupling)?src.coupling:'legacy',
       coupling_port_id:cleanPort(src.coupling_port_id),
       max_charge_kw:limit(src.max_charge_kw),
@@ -3936,13 +4026,19 @@ const HASSStudioEnergyStorage=(()=>{
     if(['off','false','0','ok','normal','clear','inactive'].includes(state))return false;
     return null;
   };
+  const socObservation=(node,h,c)=>{
+    const live=reading(h,c.entities.soc,['%','percent',''],0,100);
+    if(HASSStudioHA.automaticTest(node,c))return HASSStudioHA.deviceObservation(live,c.manual.soc);
+    const test=node?.energy_mode==='test'||(node?.energy_mode==null&&c.mode==='manual');
+    return {value:test?c.manual.soc:live,source:test?'simulated':'measured'};
+  };
   const data=(node,h)=>{
     const c=normalize(node),e=c.entities,
-      manual=node?.energy_mode==='test'||(node?.energy_mode==null&&c.mode==='manual');
-    let soc=manual?c.manual.soc:reading(h,e.soc,['%','percent',''],0,100);
+      liveDiagnostics=HASSStudioHA.automaticTest(node,c)||c.mode==='live';
+    const soc=socObservation(node,h,c).value;
     let power=HASSStudioHA.powerInput(node,h,e.power,c.manual.power,c.mode,true).kw;
     const optional={};
-    if(c.mode==='live'){
+    if(liveDiagnostics){
       const defs={
         soh:[['%','percent',''],0,100],voltage:[['V',''],0,1500],
         current:[['A',''],-2000,2000],temperature:[['°C','C',''], -50,150],
@@ -3956,13 +4052,13 @@ const HASSStudioEnergyStorage=(()=>{
       optional.cell_delta=Math.max(0,(optional.cell_max-optional.cell_min)*1000);
     const warningThreshold=Math.min(100,c.min_soc+c.warning_margin);
     const criticalThreshold=c.custom_alarm?c.alarm_soc:c.min_soc;
-    const missing=c.mode==='live'&&!!e.soc&&soc===null;
+    const missing=liveDiagnostics&&!!e.soc&&soc===null;
     const warnings=[],alarms=[];
     if(soc!==null){
       if(c.show_warning&&soc<=warningThreshold)warnings.push('Niski SOC');
       if(soc<=criticalThreshold)alarms.push('Alarm SOC');
     }
-    if(c.mode==='live'){
+    if(liveDiagnostics){
       if(c.offline_alarm&&missing)alarms.push('Brak odczytu SOC');
       if(optional.bms_alarm===true)alarms.push('Alarm BMS');
       if(c.temp_low_enabled&&optional.temperature!==null&&optional.temperature<c.temp_low)alarms.push('Niska temperatura');
@@ -3987,10 +4083,8 @@ const HASSStudioEnergyStorage=(()=>{
       node,h,c.entities.power,c.manual.power,c.mode,true);
     const kw=observed.kw,injection=kw===null?null:kw===0?0:
       c.charge_positive?-kw:kw;
-    const test=node?.energy_mode==='test'||
-      (node?.energy_mode==null&&c.mode==='manual');
-    const soc=test?c.manual.soc:reading(h,c.entities.soc,['%','percent',''],0,100);
-    const bms=c.mode==='live'?binaryAlarm(h,c.entities.bms_alarm):null;
+    const soc=socObservation(node,h,c).value;
+    const bms=HASSStudioHA.automaticTest(node,c)||c.mode==='live'?binaryAlarm(h,c.entities.bms_alarm):null;
     const issues=[];
     if(injection!==null){
       if(injection<0&&c.max_charge_kw!==null&&
@@ -4077,18 +4171,20 @@ const HASSStudioEVCharger=(()=>{
  const numeric=['power','session_energy','daily_energy','monthly_energy','total_energy','temperature','vehicle_soc','voltage_l1','voltage_l2','voltage_l3','current_l1','current_l2','current_l3'];
  const valid=value=>HASSStudioHA.entityId(value);
  const clamp=(...args)=>HASSStudioHA.clampOptional(...args);
- const defaults=()=>({mode:'live',phases:3,power_threshold_w:30,display_scale:1,show_extra:false,extra_scale:1,extra_position:'right',charging_positive:true,animate:true,
-   entities:Object.fromEntries(keys.map(k=>[k,''])),manual:{power:null,session_energy:18.6,status:'charging',alarm:false}});
+ const defaults=(emptyTest=false)=>({...(emptyTest===true?{test_values_version:1}:{}),mode:'live',phases:3,power_threshold_w:30,display_scale:1,show_extra:false,extra_scale:1,extra_position:'right',charging_positive:true,animate:true,
+   entities:Object.fromEntries(keys.map(k=>[k,''])),manual:emptyTest===true?{power:null,session_energy:null,status:null,alarm:null}:{power:null,session_energy:18.6,status:'charging',alarm:false}});
  const normalize=node=>{
-  const o=node?.ev_charger||node||{},d=defaults();
-  return {...d,...o,mode:o.mode==='manual'?'manual':'live',phases:o.phases===1?1:3,
+  const o=node?.ev_charger||node||{},emptyTest=node?.test_values_version===1||o.test_values_version===1,d=defaults(emptyTest);
+  return {...d,...o,...(emptyTest?{test_values_version:1}:{}),mode:o.mode==='manual'?'manual':'live',phases:o.phases===1?1:3,
    power_threshold_w:clamp(o.power_threshold_w,0,1000,30),display_scale:HASSStudioReadoutScale.factor(o.display_scale),
    extra_scale:HASSStudioReadoutScale.factor(o.extra_scale),
    extra_position:o.extra_position==='left'?'left':'right',show_extra:o.show_extra===true,
    charging_positive:o.charging_positive!==false,animate:o.animate!==false,
    entities:Object.fromEntries(keys.map(k=>[k,valid(o.entities?.[k])])),
-   manual:{power:clamp(o.manual?.power,-500,500,null),session_energy:clamp(o.manual?.session_energy,0,100000,18.6),
-     status:['charging','ready','disconnected','fault'].includes(o.manual?.status)?o.manual.status:'charging',alarm:o.manual?.alarm===true}};
+   manual:{power:emptyTest?HASSStudioHA.testNumber(o.manual?.power,-500,500):clamp(o.manual?.power,-500,500,null),
+     session_energy:emptyTest?HASSStudioHA.testNumber(o.manual?.session_energy,0,100000):clamp(o.manual?.session_energy,0,100000,18.6),
+     status:['charging','ready','disconnected','fault'].includes(o.manual?.status)?o.manual.status:emptyTest?null:'charging',
+     alarm:emptyTest?HASSStudioHA.testBoolean(o.manual?.alarm):o.manual?.alarm===true}};
  };
  const reading=(h,id,unit,kind)=>{
   const r=HASSStudioHA.reading(h,id);
@@ -4115,27 +4211,32 @@ const HASSStudioEVCharger=(()=>{
     ['off','false','0','normal','ok','clear'].includes(s)?false:null;
  };
  const data=(node,h,withObservations=false)=>{
-  const c=normalize(node),manual=node?.energy_mode==='test'||(node?.energy_mode==null&&c.mode==='manual');
+  const c=normalize(node),automatic=HASSStudioHA.automaticTest(node,c),
+    manual=!automatic&&(node?.energy_mode==='test'||(node?.energy_mode==null&&c.mode==='manual'));
   const get=(key,kind)=>manual?(key==='power'?c.manual.power:key==='session_energy'?c.manual.session_energy:null):reading(h,c.entities[key],null,kind);
   const powerReading=HASSStudioHA.powerInput(node,h,c.entities.power,c.manual.power,c.mode,true),
-    power=powerReading.kw,session=get('session_energy','energy');
+    power=powerReading.kw;
+  const sessionObs=automatic?HASSStudioHA.deviceObservation(get('session_energy','energy'),c.manual.session_energy):null;
+  const session=automatic?sessionObs.value:get('session_energy','energy');
   const diagnostics={};
   for(const k of numeric.filter(k=>!['power','session_energy'].includes(k))){
     const kind=k.endsWith('_energy')?'energy':k==='temperature'?'temp':k==='vehicle_soc'?'soc':k.startsWith('voltage')?'v':'a';
     diagnostics[k]=get(k,kind);
   }
-  const explicit=manual?c.manual.status:state(h,c.entities.status);
-  const reportedAlarm=manual?c.manual.alarm:alarmReading(h,c.entities.alarm);
+  const statusObs=automatic?HASSStudioHA.deviceObservation(state(h,c.entities.status),c.manual.status):null;
+  const alarmObs=automatic?HASSStudioHA.deviceObservation(alarmReading(h,c.entities.alarm),c.manual.alarm):null;
+  const explicit=automatic?statusObs.value:manual?c.manual.status:state(h,c.entities.status);
+  const reportedAlarm=automatic?alarmObs.value:manual?c.manual.alarm:alarmReading(h,c.entities.alarm);
   const fault=reportedAlarm===true||explicit==='fault';
   const positive=power===null?null:(c.charging_positive?power:-power)*1000>c.power_threshold_w;
-  const status=fault?'fault':explicit==='disconnected'?'disconnected':positive===true||explicit==='charging'&&positive!==false?'charging':
+  const status=fault?'fault':automatic&&explicit!==null?explicit:explicit==='disconnected'?'disconnected':positive===true||explicit==='charging'&&positive!==false?'charging':
     explicit==='ready'||positive===false?'ready':'unknown';
   const result={c,power,session,diagnostics,status,fault};
   if(withObservations){
     // Reported status/alarm are independent of inferred LED state.
     const observed=value=>({value,source:value===null?'missing':manual?'simulated':'measured'});
     result.observations={power:{value:power,source:powerReading.source},
-      session_energy:observed(session),status:observed(explicit),alarm:observed(reportedAlarm),
+      session_energy:sessionObs||observed(session),status:statusObs||observed(explicit),alarm:alarmObs||observed(reportedAlarm),
       ...Object.fromEntries(Object.entries(diagnostics).map(([k,v])=>[k,observed(v)]))};
   }
   return result;
@@ -4199,14 +4300,14 @@ if(typeof module!=='undefined'&&module.exports)module.exports=HASSStudioEVCharge
 
 /* Building load: original, editable house/garage/workshop SVG and HA electrical load. */
 const HASSStudioBuilding=(()=>{
- const defaults=()=>({mode:'live',power_entity:'',daily_entity:'',power_kw:null,daily_kwh:0,show_readout:true,readout_scale:1,measurement:'individual',remaining_enabled:false,remaining_kw:null,window_glow:true});
+ const defaults=(emptyTest=false)=>({...(emptyTest===true?{test_values_version:1}:{}),mode:'live',power_entity:'',daily_entity:'',power_kw:null,daily_kwh:emptyTest===true?null:0,show_readout:true,readout_scale:1,measurement:'individual',remaining_enabled:false,remaining_kw:null,window_glow:true});
  const clamp=(...args)=>HASSStudioHA.clampOptional(...args);
  const entity=value=>HASSStudioHA.entityId(value);
  const normalize=n=>{
-  const x=n?.building||n||{},d=defaults();
-  return {...d,...x,mode:x.mode==='manual'?'manual':'live',power_entity:entity(x.power_entity),
-   daily_entity:entity(x.daily_entity),power_kw:clamp(x.power_kw,x.measurement==='net'?-10000:0,10000,null),
-   daily_kwh:clamp(x.daily_kwh,0,1000000,0),remaining_enabled:x.remaining_enabled===true,remaining_kw:clamp(x.remaining_kw,0,10000,null),
+  const x=n?.building||n||{},emptyTest=n?.test_values_version===1||x.test_values_version===1,d=defaults(emptyTest);
+  return {...d,...x,...(emptyTest?{test_values_version:1}:{}),mode:x.mode==='manual'?'manual':'live',power_entity:entity(x.power_entity),
+   daily_entity:entity(x.daily_entity),power_kw:(emptyTest?HASSStudioHA.testNumber:clamp)(x.power_kw,x.measurement==='net'?-10000:0,10000,null),
+   daily_kwh:emptyTest?HASSStudioHA.testNumber(x.daily_kwh,0,1000000):clamp(x.daily_kwh,0,1000000,0),remaining_enabled:x.remaining_enabled===true,remaining_kw:(emptyTest?HASSStudioHA.testNumber:clamp)(x.remaining_kw,0,10000,null),
    readout_scale:HASSStudioReadoutScale.factor(x.readout_scale),
    measurement:['aggregate','net'].includes(x.measurement)?x.measurement:'individual',
    show_readout:x.show_readout!==false,window_glow:x.window_glow!==false};
@@ -4320,7 +4421,7 @@ const HASSStudioBuilding=(()=>{
  const setManualPower=(node,value)=>{
   const c=node.building||(node.building=defaults()),old=normalize(node);
   const key=old.measurement==='individual'&&old.remaining_enabled?'remaining_kw':'power_kw';
-  c[key]=clamp(value,old.measurement==='net'?-10000:0,10000,null);
+  c[key]=(old.test_values_version===1?HASSStudioHA.testNumber:clamp)(value,old.measurement==='net'?-10000:0,10000,null);
   return c[key];
  };
  // Per-building, explicit migration only; never rewrite older meters on load.
@@ -4342,8 +4443,11 @@ const HASSStudioBuilding=(()=>{
  const data=(node,h)=>{
   const c=normalize(node);
   const power=HASSStudioHA.powerInput(node,h,c.power_entity,
-    manualPower(c),c.mode).kw;
-  const daily=c.mode==='manual'?c.daily_kwh:numeric(h,c.daily_entity,'energy');
+    manualPower(c),c.mode,HASSStudioHA.automaticTest(node,c)&&c.measurement==='net').kw;
+  const liveDaily=numeric(h,c.daily_entity,'energy');
+  const daily=HASSStudioHA.automaticTest(node,c)?
+    HASSStudioHA.deviceObservation(liveDaily,c.daily_kwh).value:
+    c.mode==='manual'?c.daily_kwh:liveDaily;
   return {c,power,daily,measurement:c.measurement};
  };
  const geometry=()=>({x:0,y:0,width:150,height:150,centerX:75,labelY:163,readingY:177});
@@ -5003,6 +5107,10 @@ const HASSStudioEnergyBalance=(()=>{
       const manual=p.grid_strategy==='signed_total'?c.manual.total_kw:
          c.manual.import_kw!==null&&c.manual.export_kw!==null?
            c.manual.import_kw-c.manual.export_kw:null;
+      if(HASSStudioHA.automaticTest(n,c)){
+        const selected=HASSStudioHA.deviceObservation(measured,manual);
+        return {kw:selected.value,source:selected.source};
+      }
       return HASSStudioHA.powerInput(n,h,
         p.grid_strategy==='signed_total'?c.entities.total_kw:'',
         manual,c.mode,true).source==='simulated'?
@@ -5047,7 +5155,7 @@ const HASSStudioEnergyBalance=(()=>{
       kw=r.kw;source=kw===null?'missing':r.source;
       if(n.type==='power_grid'&&n.energy_grid_auto===true&&p.mode==='device')
         return {mode:'calculate',source:'pending',injection_kw:null};
-      if(scenario==='live'&&source==='simulated'&&n.energy_mode==null&&n.energy_fallback_enabled!==true){
+      if(scenario==='live'&&source==='simulated'&&!HASSStudioHA.automaticTest(n)&&n.energy_mode==null&&n.energy_fallback_enabled!==true){
         kw=null;source='missing';
       }
     }
@@ -7170,6 +7278,7 @@ const HASSStudioReadoutResolver=(()=>{
       observation(text,'',source,name,'text');
   };
   const directMode=node=>{
+    if(ha.automaticTest(node))return 'auto';
     if(['auto','ha','test'].includes(node.energy_mode))return node.energy_mode;
     if(node.energy_fallback_enabled===true)return 'auto';
     if(node.energy_fallback_enabled===false)return 'ha';
@@ -7354,7 +7463,7 @@ const HASSStudioReadoutResolver=(()=>{
         const live=entity(s.entity_id),mode=directMode(node);
         const test=config.test.enabled?typed(config.test.value,config.test.unit==='auto'?'':config.test.unit,
           'simulated',live.name):missing(live.name,live.unit);
-        const allowTest=mode==='test'||mode==='auto'&&node.energy_fallback_enabled===true;
+        const allowTest=ha.automaticTest(node)||mode==='test'||mode==='auto'&&node.energy_fallback_enabled===true;
         const selected=ha.selectObservation({measured:mode==='test'?null:live,
           test,testEnabled:allowTest&&config.test.enabled===true});
         // Keep the legacy diagnostic/name/unit of an unavailable observation;
@@ -7829,6 +7938,10 @@ const HASSStudioLayout = (() => {
   const registry=HASSStudioDeviceRegistry;
   const colors={hot:'#ed835a',cold:'#57a6db',solar:'#e5b35e',return:'#778cbe'};
   const clamp=(...args)=>HASSStudioHA.clampCoercive(...args);
+  const flatTest=(node,key,min,max,legacy)=>node.test_values_version===1?
+    HASSStudioHA.testNumber(node[key],min,max):clamp(node[key],min,max,legacy);
+  const flatBoolean=(node,key)=>node.test_values_version===1?
+    HASSStudioHA.testBoolean(node[key]):node[key]===true;
   const validEntity=value=>HASSStudioHA.validLegacyEntity(value);
   const freshId=(prefix)=>prefix+Math.random().toString(36).slice(2,10);
   const record=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
@@ -7993,6 +8106,7 @@ const HASSStudioLayout = (() => {
     const nodes=(Array.isArray(source.nodes)?source.nodes:[]).filter(v=>v && registry.isNodeType(v.type) &&
       typeof v.id==='string').slice(0,MAX_NODES).map(v=>({
       id:v.id.slice(0,32),type:v.type,
+      ...(v.test_values_version===1?{test_values_version:1}:{}),
       x:clamp(v.x,-5000,10000,40),y:clamp(v.y,-5000,10000,40),
       scale:clamp(v.scale,0.5,2.4,1),readout_scale:HASSStudioReadoutScale.factor(v.readout_scale),
       scale_mode:v.type==='tank' && v.variant==='modular' && v.scale_mode==='free'?'free':'proportional',
@@ -8005,19 +8119,19 @@ const HASSStudioLayout = (() => {
       solid_state:['auto','burning','embers','off'].includes(v.solid_state)?v.solid_state:'auto',
       solid_glow:clamp(v.solid_glow,0,100,78),
       pellet_level_entity:validEntity(v.pellet_level_entity)?v.pellet_level_entity:'',
-      pellet_level_manual:v.pellet_level_manual===true,pellet_level_test:clamp(v.pellet_level_test,0,100,80),pellet_alarm_pct:clamp(v.pellet_alarm_pct,0,100,20),
+      pellet_level_manual:v.pellet_level_manual===true,pellet_level_test:flatTest(v,'pellet_level_test',0,100,80),pellet_alarm_pct:clamp(v.pellet_alarm_pct,0,100,20),
       pellet_test_mode:v.pellet_test_mode===true,
-      pellet_manual_state:['off','ignition','burning','embers'].includes(v.pellet_manual_state)?v.pellet_manual_state:'burning',
-      pellet_manual_temperature:clamp(v.pellet_manual_temperature,-40,150,65),
+      pellet_manual_state:['off','ignition','burning','embers'].includes(v.pellet_manual_state)?v.pellet_manual_state:v.test_values_version===1?null:'burning',
+      pellet_manual_temperature:flatTest(v,'pellet_manual_temperature',-40,150,65),
       pellet_manual_power_unit:v.pellet_manual_power_unit==='kW'?'kW':'%',
-      pellet_manual_power:clamp(v.pellet_manual_power,0,v.pellet_manual_power_unit==='kW'?500:100,65),
-      pellet_manual_feeder:v.pellet_manual_feeder===true,
-      pellet_manual_alarm:v.pellet_manual_alarm===true,
+      pellet_manual_power:flatTest(v,'pellet_manual_power',0,v.pellet_manual_power_unit==='kW'?500:100,65),
+      pellet_manual_feeder:flatBoolean(v,'pellet_manual_feeder'),
+      pellet_manual_alarm:flatBoolean(v,'pellet_manual_alarm'),
       pellet_burner_power_entity:validEntity(v.pellet_burner_power_entity)?v.pellet_burner_power_entity:'',
       pellet_feeder_entity:validEntity(v.pellet_feeder_entity)?v.pellet_feeder_entity:'',
       pellet_alarm_entity:validEntity(v.pellet_alarm_entity)?v.pellet_alarm_entity:'',
       hp_power_entity:validEntity(v.hp_power_entity)?v.hp_power_entity:'',hp_fan_entity:validEntity(v.hp_fan_entity)?v.hp_fan_entity:'',
-      hp_max_rpm:clamp(v.hp_max_rpm,100,20000,1800),hp_glow:clamp(v.hp_glow,0,100,65),hp_test_mode:v.hp_test_mode===true,hp_manual_kw:clamp(v.hp_manual_kw,0,500,0),hp_manual_fan:clamp(v.hp_manual_fan,0,100,0),
+      hp_max_rpm:clamp(v.hp_max_rpm,100,20000,1800),hp_glow:clamp(v.hp_glow,0,100,65),hp_test_mode:v.hp_test_mode===true,hp_manual_kw:flatTest(v,'hp_manual_kw',0,500,0),hp_manual_fan:flatTest(v,'hp_manual_fan',0,100,0),
       gas_draw_entity:validEntity(v.gas_draw_entity)?v.gas_draw_entity:'',gas_glow:clamp(v.gas_glow,0,100,62),
       electric_power_entity:validEntity(v.electric_power_entity)?v.electric_power_entity:'',
       electric_load_entity:validEntity(v.electric_load_entity)?v.electric_load_entity:'',
@@ -8041,7 +8155,7 @@ const HASSStudioLayout = (() => {
        energy_grid_auto:v.energy_grid_auto===true,
         energy_grid_connected:v.energy_grid_connected!==false,
        energy_power_entity:validEntity(v.energy_power_entity)?v.energy_power_entity:'',
-       energy_manual_kw:v.energy_manual_kw==null?null:clamp(v.energy_manual_kw,0,10000,0),
+       energy_manual_kw:v.test_values_version===1?HASSStudioHA.testNumber(v.energy_manual_kw,0,10000):v.energy_manual_kw==null?null:clamp(v.energy_manual_kw,0,10000,0),
        energy_role:HASSStudioEnergyTopology.node(v).role,
       energy_ports:HASSStudioEnergyTopology.node(v).ports,
       energy_buses:HASSStudioEnergyTopology.node(v).buses,
@@ -8049,7 +8163,7 @@ const HASSStudioLayout = (() => {
       entities:(Array.isArray(v.entities)?v.entities:[]).slice(0,20).map(e=>({
         entity:validEntity(e.entity)?e.entity:'',label:String(e.label||'').slice(0,64)})),
       radiator:v.type==='radiator'?HASSStudioRadiator.normalize(v):undefined,
-      manifold:v.type==='manifold'?HASSStudioManifold.normalize(v.manifold||v):undefined,
+      manifold:v.type==='manifold'?HASSStudioManifold.normalize(v):undefined,
       building:v.type==='building'?HASSStudioBuilding.normalize(v):undefined,
       distribution_board:v.type==='distribution_board'?HASSStudioDistributionBoard.normalize(v):undefined,
       ev_charger:v.type==='ev_charger'?HASSStudioEVCharger.normalize(v):undefined,
@@ -9212,6 +9326,10 @@ const HASSStudioEditorInspector = (() => {
         '<input data-field="'+key+'" type="'+type+'" value="'+esc(val??'')+'"'+attr+'/>';
       return '<label>'+esc(name)+input+'</label>';
     };
+    // Only the new TEST contract gets an unset option. Legacy selectors keep
+    // their historic values and controls until the separate migration.
+    const testOptions=(fresh,options)=>fresh?[['','Nie ustawiono'],...options]:options;
+    const testBoolean=(fresh,value)=>fresh&&value==null?'':value?'true':'false';
     const entityField=(value,kind,index)=>{
       return '<input type="search" list="ss-entity-list" data-field="'+kind+'"'+
         (index!==undefined?' data-index="'+index+'"':'')+
@@ -9275,6 +9393,10 @@ const HASSStudioEditorInspector = (() => {
       }else{
       const deviceName=selection.type==='connection'?(obj.type==='electric'?'Przewód elektryczny':'Rura'):
         (registry.resolve(obj.type,obj.variant)?.device?.[lang]||L[obj.type]||obj.type);
+      const automatic=selection.type==='node'&&HASSStudioHA.automaticTest(obj);
+      const automaticNote='<p class="ss-note">'+esc(lang==='en'?
+        'HA first. TEST is optional (including zero); leave it blank to disable it. Calculations are used if available.':
+        'Najpierw HA. TEST jest opcjonalny (również 0); puste pole go wyłącza. Gdy można, brak danych uzupełniają obliczenia.')+'</p>';
       // One dedicated, nonduplicating inspector for the inverter. Other devices
       // retain their existing inspector until their own migration is reviewed.
       if(selection.type==='node'&&obj.type==='inverter'){
@@ -9285,7 +9407,7 @@ const HASSStudioEditorInspector = (() => {
         const inverterFields=HASSStudioDeviceParameters.inverter;
         const mode=obj.energy_mode||
           (obj.energy_fallback_enabled===true?'auto':c.mode==='manual'?'test':'ha');
-        const test=mode==='test'||mode==='auto'&&obj.energy_fallback_enabled===true;
+        const test=automatic||mode==='test'||mode==='auto'&&obj.energy_fallback_enabled===true;
         const sect=(id,label,icon,body,initial=false)=>
           '<details class="ss-section-details" data-section="'+id+'"'+
           (openSections.has(id)?(openSections.get(id)?' open':''):(initial?' open':''))+
@@ -9297,9 +9419,9 @@ const HASSStudioEditorInspector = (() => {
         markup+='<div class="ss-inspector-heading">'+sectionIcon('mdi:solar-power')+
           '<span>'+esc(obj.label||deviceName)+'</span></div>';
         let basics=field('Nazwa falownika','label',obj.label)+
-          field('Źródło danych','energy_mode',mode,'text',[
-            ['auto','Automatycznie: HA → TEST'],['ha','Tylko Home Assistant'],['test','Symulacja ręczna']]);
-        if(mode==='auto')basics+=field('Używaj wartości TEST, gdy brakuje odczytu HA',
+          (automatic?'':field('Źródło danych','energy_mode',mode,'text',[
+            ['auto','Automatycznie: HA → TEST'],['ha','Tylko Home Assistant'],['test','Symulacja ręczna']]));
+        if(!automatic&&mode==='auto')basics+=field('Używaj wartości TEST, gdy brakuje odczytu HA',
           'energy_fallback_enabled',obj.energy_fallback_enabled?'true':'false','text',
           [['true','Tak'],['false','Nie']]);
         const inverterKind=HASSStudioInverter.kind(obj);
@@ -9337,7 +9459,7 @@ const HASSStudioEditorInspector = (() => {
         markup+=sect('inverter-basics','1. Podstawowe ustawienia i wygląd','mdi:tune-variant',basics,true);
 
         const pvResolved=HASSStudioInverterReadings.resolve(obj,editor._hass,c);
-        let readings=metric(inverterFields.core.ac_power,'inv_entity_ac_power',
+        let readings=(automatic?automaticNote:'')+metric(inverterFields.core.ac_power,'inv_entity_ac_power',
           c.entities.ac_power,'inv_manual_ac_power',c.manual_enabled?.ac_power?
           c.manual.ac_power:'')+
           field('Jednostka odczytu AC z HA','inv_ac_input_unit',c.ac_input_unit||'auto','text',
@@ -9345,8 +9467,9 @@ const HASSStudioEditorInspector = (() => {
           metric(inverterFields.core.temperature,'inv_entity_temperature',
             c.entities.temperature,'inv_manual_temperature',c.manual_enabled?.temperature?
               c.manual.temperature:'')+
-          metric(inverterFields.core.status,'inv_entity_status',c.entities.status,
-            'inv_manual_status',c.manual_enabled?.status?c.manual.status:'')+
+          metric(automatic?{...inverterFields.core.status,formOptions:inverterFields.core.status.formOptions.filter(([value])=>value!=='auto')}:inverterFields.core.status,
+            'inv_entity_status',c.entities.status,
+            'inv_manual_status',c.manual_enabled?.status&&(!automatic||c.manual.status!=='auto')?c.manual.status:'')+
           metric(inverterFields.core.alarm,'inv_entity_alarm',c.entities.alarm,
             'inv_manual_alarm',c.manual_enabled?.alarm?(c.manual.alarm?'true':'false'):'');
         if(editor._config?.editor_version===1&&editor._config?.layout_mode==='custom'){
@@ -9485,13 +9608,13 @@ const HASSStudioEditorInspector = (() => {
             (obj.energy_fallback_enabled===true?'auto':
               obj.energy_fallback_enabled===false?'ha':
               (c?.mode==='manual'||obj.hp_test_mode===true)?'test':'ha');
-          const test=mode==='test'||mode==='auto'&&obj.energy_fallback_enabled===true;
-          markup+=field('Źródło danych','energy_mode',mode,'text',
+          const test=automatic||mode==='test'||mode==='auto'&&obj.energy_fallback_enabled===true;
+          markup+=automatic?automaticNote:field('Źródło danych','energy_mode',mode,'text',
             [['auto','Automatycznie: HA → TEST'],['ha','Tylko Home Assistant'],['test','Symulacja ręczna']]);
           markup+=field('Jednostka mocy z HA','energy_power_unit',
              ['W','kW','MW'].includes(obj.energy_power_unit)?obj.energy_power_unit:'auto','text',
              [['auto','Automatycznie z HA'],['W','W'],['kW','kW'],['MW','MW']]);
-           if(mode==='auto')markup+=field('Wartość testowa, gdy czujnik HA nie działa',
+           if(!automatic&&mode==='auto')markup+=field('Wartość testowa, gdy czujnik HA nie działa',
             'energy_fallback_enabled',obj.energy_fallback_enabled?'true':'false','text',
             [['true','Włączona'],['false','Wyłączona']]);
           const metric=(title,entityKey,entity,testKey,testValue,unit='kW',entityLabel='Czujnik Home Assistant')=>{
@@ -9615,7 +9738,7 @@ const HASSStudioEditorInspector = (() => {
           markup+=field('Pokaż odczyt','building_show_readout',c.show_readout?'true':'false','text',[['true','Tak'],['false','Nie']]);
           markup+=field('Skala odczytu (%)','building_readout_scale',Math.round(c.readout_scale*100),'range',null,'min="40" max="150" step="5"');
           markup+=field('Podświetlaj okna przy poborze','building_window_glow',c.window_glow?'true':'false','text',[['true','Tak'],['false','Nie']]);
-          if(c.mode==='manual')markup+=
+          if(automatic||c.mode==='manual')markup+=
              field('Test zużycia dziennego (kWh)','building_daily_kwh',c.daily_kwh,'number',null,'min="0" step="0.1"');
           markup+='<p class="ss-note">Udział energii PV i sieci to osobny bilans. Pomiar zbiorczy nie jest dodawany do jego odbiorników.</p>';
         }
@@ -9639,11 +9762,13 @@ const HASSStudioEditorInspector = (() => {
             if(d.phases===1&&/_(?:l2|l3)$/.test(key))continue;
             markup+=field(labels[key]||key,'ev_entity_'+key,d.entities[key]||'','search',null,'list="ss-entity-list"');
           }
-          if(d.mode==='manual'){
+          if(automatic||d.mode==='manual'){
+            if(automatic)markup+='<details><summary>Wartości TEST (opcjonalne)</summary>';
             
             markup+=field('Test energii sesji (kWh)','ev_manual_session_energy',d.manual.session_energy,'number',null,'min="0" step="0.1"');
-            markup+=field('Test statusu','ev_manual_status',d.manual.status,'text',[['charging','Ładowanie'],['ready','Gotowość'],['disconnected','Niepodłączona'],['fault','Awaria']]);
-            markup+=field('Test alarmu','ev_manual_alarm',d.manual.alarm?'true':'false','text',[['false','Brak'],['true','Alarm']]);
+            markup+=field('Test statusu','ev_manual_status',d.manual.status,'text',testOptions(d.test_values_version===1,[['charging','Ładowanie'],['ready','Gotowość'],['disconnected','Niepodłączona'],['fault','Awaria']]));
+            markup+=field('Test alarmu','ev_manual_alarm',testBoolean(d.test_values_version===1,d.manual.alarm),'text',testOptions(d.test_values_version===1,[['false','Brak'],['true','Alarm']]));
+            if(automatic)markup+='</details>';
           }
           markup+='<p class="ss-note">Historia sesji wymaga liczników/rekordów w HA. Panel tylko odczytuje dane; nie steruje ładowaniem.</p>';
         }
@@ -9696,7 +9821,7 @@ const HASSStudioEditorInspector = (() => {
             ['cell_max','Maksymalne napięcie celi (V)'],['cell_delta','Różnica ogniw (mV)'],
             ['cycles','Liczba cykli'],['bms_alarm','Alarm BMS (binary sensor/status)']
           ])markup+=field(label,'storage_entity_'+key,c.entities[key]||'','search',null,'list="ss-entity-list"');
-          if(c.mode==='manual')markup+=field('Test SOC (%)','storage_manual_soc',c.manual.soc,'number',null,'min="0" max="100"');
+          if(automatic||c.mode==='manual')markup+=field('Test SOC (%)','storage_manual_soc',c.manual.soc,'number',null,'min="0" max="100"');
           markup+='<p class="ss-note">Progi i alarmy służą wyłącznie do prezentacji. Nie zmieniają ustawień falownika ani BMS.</p>';
         }
         if(isRadiator){
@@ -9704,10 +9829,10 @@ const HASSStudioEditorInspector = (() => {
           markup+=field('Odbicie lustrzane (lewo/prawo)','rad_mirror_horizontal',c.mirror_horizontal?'true':'false','text',[['false','Normalny'],['true','Odbity']]);
           markup+=field('Skala wyświetlacza (%)','rad_display_scale',Math.round((c.display_scale||1)*100),'range',null,'min="40" max="150" step="5"');
           markup+=field('Wyświetlacz','rad_display',c.display!==false?'true':'false','text',[['true','Widoczny'],['false','Ukryty']]);
-          markup+=field('Źródło danych','rad_mode',c.mode||'live','text',[['live','Home Assistant'],['manual','Symulacja']]);
+          markup+=automatic?automaticNote:field('Źródło danych','rad_mode',c.mode||'live','text',[['live','Home Assistant'],['manual','Symulacja']]);
           markup+=field('Czujnik temperatury','rad_temperature_entity',c.temperature_entity||'','search',null,'list="ss-entity-list"');
           markup+=field('Czujnik otwarcia (%)','rad_valve_entity',c.valve_entity||'','search',null,'list="ss-entity-list"');
-          if(c.mode==='manual')markup+=field('Test temperatury','rad_manual_temperature',c.manual_temperature,'number')+field('Test otwarcia (%)','rad_manual_open',c.manual_open,'number');
+          if(automatic||c.mode==='manual')markup+=field('Test temperatury','rad_manual_temperature',c.manual_temperature,'number')+field('Test otwarcia (%)','rad_manual_open',c.manual_open,'number');
         }
         if(isManifold){
           const c=obj.manifold||HASSStudioManifold.defaults();
@@ -9715,7 +9840,7 @@ const HASSStudioEditorInspector = (() => {
           markup+=field('Rozstaw obiegów','mf_pitch',c.pitch||260,'number',null,'min="165" max="400" step="5"');
           markup+=field('Skala wyświetlaczy (%)','mf_display_scale',Math.round((c.display_scale||1)*100),'range',null,'min="40" max="150" step="5"');
           markup+=field('Sterowanie siłownikami','mf_actuatorMode',c.actuatorMode||'individual','text',[['individual','Indywidualne'],['common','Wspólne']]);
-          markup+=field('Źródło danych','mf_mode',c.mode||'live','text',[['live','Home Assistant'],['manual','Symulacja']]);
+          markup+=automatic?automaticNote:field('Źródło danych','mf_mode',c.mode||'live','text',[['live','Home Assistant'],['manual','Symulacja']]);
           const list=HASSStudioManifold.normalize(c).circuits;
           for(let i=0;i<list.length;i++){
             const q=list[i];markup+='<details><summary>Obieg '+(i+1)+'</summary>';
@@ -9724,7 +9849,7 @@ const HASSStudioEditorInspector = (() => {
             markup+=field('Skala tego wyświetlacza (%)','mf_c_'+i+'_display_scale',Math.round(q.display_scale*100),'number',null,'min="40" max="150" step="5"');
             for(const k of ['tempOut','tempReturn','flow','open']){
               markup+=field('Encja '+k,'mf_c_'+i+'_entity_'+k,q.entities?.[k]||'','search',null,'list="ss-entity-list"');
-              if(c.mode==='manual')markup+=field('Test '+k,'mf_c_'+i+'_manual_'+k,q[k]??0,'number',null,'step="0.1"');
+              if(automatic||c.mode==='manual')markup+=field('Test '+k,'mf_c_'+i+'_manual_'+k,c.test_values_version===1?q[k]:q[k]??0,'number',null,'step="0.1"');
             }
             markup+='</details>';
           }
@@ -9763,37 +9888,40 @@ const HASSStudioEditorInspector = (() => {
             field(L.gasGlow,'gas_glow',obj.gas_glow,'range',null,'min="0" max="100" step="5"')+
             '<p class="ss-note">'+esc(L.gasHelp)+'</p>';
           if(obj.variant==='pellet_modern'){
-             const test=obj.pellet_test_mode===true;
-             markup+=field('Tryb danych kotła pelletowego','pellet_test_mode',test?'true':'false','text',
+             const test=obj.pellet_test_mode===true,fresh=obj.test_values_version===1;
+             markup+=automatic?automaticNote:field('Tryb danych kotła pelletowego','pellet_test_mode',test?'true':'false','text',
                 [['false','Home Assistant'],['true','Symulacja ręczna']]);
-             if(test){
-               markup+=field('Test temperatury (°C)','pellet_manual_temperature',obj.pellet_manual_temperature??65,'number',null,'min="-40" max="150" step="0.5"')+
-                 field('Test stanu palnika','pellet_manual_state',obj.pellet_manual_state||'burning','text',
-                   [['off','Wyłączony'],['ignition','Rozpalanie'],['burning','Praca'],['embers','Wygaszanie']])+
+             if(test||automatic){
+               if(automatic)markup+='<details><summary>Wartości TEST (opcjonalne)</summary>';
+               markup+=field('Test temperatury (°C)','pellet_manual_temperature',fresh?obj.pellet_manual_temperature:obj.pellet_manual_temperature??65,'number',null,'min="-40" max="150" step="0.5"')+
+                 field('Test stanu palnika','pellet_manual_state',fresh?obj.pellet_manual_state:obj.pellet_manual_state||'burning','text',
+                   testOptions(fresh,[['off','Wyłączony'],['ignition','Rozpalanie'],['burning','Praca'],['embers','Wygaszanie']]))+
                  field('Jednostka mocy palnika','pellet_manual_power_unit',obj.pellet_manual_power_unit||'%','text',[['%','%'],['kW','kW']])+
-                 field('Test mocy palnika','pellet_manual_power',obj.pellet_manual_power??65,'number',null,'min="0" step="0.1"')+
-                 field('Test podajnika','pellet_manual_feeder',obj.pellet_manual_feeder?'true':'false','text',[['false','Wyłączony'],['true','Aktywny']])+
-                 field('Test alarmu','pellet_manual_alarm',obj.pellet_manual_alarm?'true':'false','text',[['false','Brak'],['true','Alarm']])+
-                 field(L.pelletLevelTest,'pellet_level_test',obj.pellet_level_test??80,'number',null,'min="0" max="100" step="1"');
-             }else{
+                 field('Test mocy palnika','pellet_manual_power',fresh?obj.pellet_manual_power:obj.pellet_manual_power??65,'number',null,'min="0" step="0.1"')+
+                 field('Test podajnika','pellet_manual_feeder',testBoolean(fresh,obj.pellet_manual_feeder),'text',testOptions(fresh,[['false','Wyłączony'],['true','Aktywny']]))+
+                 field('Test alarmu','pellet_manual_alarm',testBoolean(fresh,obj.pellet_manual_alarm),'text',testOptions(fresh,[['false','Brak'],['true','Alarm']]))+
+                 field(L.pelletLevelTest,'pellet_level_test',fresh?obj.pellet_level_test:obj.pellet_level_test??80,'number',null,'min="0" max="100" step="1"');
+               if(automatic)markup+='</details>';
+             }
+             if(!test||automatic){
                markup+=field('Encja mocy/modulacji palnika (% / W / kW)','pellet_burner_power_entity',obj.pellet_burner_power_entity||'','search',null,'list="ss-entity-list"')+
                  field('Encja podajnika','pellet_feeder_entity',obj.pellet_feeder_entity||'','search',null,'list="ss-entity-list"')+
                  field('Encja alarmu','pellet_alarm_entity',obj.pellet_alarm_entity||'','search',null,'list="ss-entity-list"')+
                  field(L.pelletLevelEntity,'pellet_level_entity',obj.pellet_level_entity||'','search',null,'list="ss-entity-list"')+
-                 field(L.pelletLevelMode,'pellet_level_manual',obj.pellet_level_manual?'true':'false','text',[['false',L.pelletLevelHA],['true',L.pelletLevelManual]])+
-                 (obj.pellet_level_manual?field(L.pelletLevelTest,'pellet_level_test',obj.pellet_level_test??80,'number',null,'min="0" max="100" step="1"'):'');
+                 (automatic?'':field(L.pelletLevelMode,'pellet_level_manual',obj.pellet_level_manual?'true':'false','text',[['false',L.pelletLevelHA],['true',L.pelletLevelManual]])+
+                 (obj.pellet_level_manual?field(L.pelletLevelTest,'pellet_level_test',fresh?obj.pellet_level_test:obj.pellet_level_test??80,'number',null,'min="0" max="100" step="1"'):''));
              }
              markup+=field(L.pelletAlarm,'pellet_alarm_pct',obj.pellet_alarm_pct??20,'number',null,'min="0" max="100" step="1"');
            }
           if(obj.variant==='heatpump_modern')markup+=
-             (obj.hp_test_mode?field('Test wentylatora (%)','hp_manual_fan',obj.hp_manual_fan??0,'number',null,'min="0" max="100" step="1"'):'')+
+             (automatic||obj.hp_test_mode?field('Test wentylatora (%)','hp_manual_fan',obj.test_values_version===1?obj.hp_manual_fan:obj.hp_manual_fan??0,'number',null,'min="0" max="100" step="1"'):'')+
              
             field(L.hpFan,'hp_fan_entity',obj.hp_fan_entity,'search',null,'list="ss-entity-list"')+
             field(L.hpMaxRpm,'hp_max_rpm',obj.hp_max_rpm,'number',null,'min="100" max="20000" step="100"')+
             field(L.hpGlow,'hp_glow',obj.hp_glow,'range',null,'min="0" max="100" step="5"');
           if(['solid_fuel','pellet_modern','fireplace_modern'].includes(obj.variant)){
             markup+=(obj.variant==='solid_fuel'?field(L.solidFuel,'solid_fuel',obj.solid_fuel,'text',[['wood',L.solidWood],['coal',L.solidCoal]]):'')+
-              (obj.variant==='pellet_modern'&&obj.pellet_test_mode?'':field(L.solidState,'solid_state',obj.solid_state,'text',[['auto',L.solidAuto],['burning',L.solidBurning],['embers',L.solidEmbers],['off',L.solidOff]]))+
+              (obj.variant==='pellet_modern'&&(automatic||obj.pellet_test_mode)?'':field(L.solidState,'solid_state',obj.solid_state,'text',[['auto',L.solidAuto],['burning',L.solidBurning],['embers',L.solidEmbers],['off',L.solidOff]]))+
               field(L.solidGlow,'solid_glow',obj.solid_glow,'range',null,'min="0" max="100" step="5"')+
               '<p class="ss-note">'+esc(L.solidHelp)+'</p>';
           }else if(obj.variant==='heatpump')markup+=field('Tryb pracy pompy (wizualizacja)','burner_mode',obj.burner_mode,'text',[['auto','Automatyczny'],['on','Pracuje — test'],['off','Wyłączona — test']]);
@@ -9803,10 +9931,12 @@ const HASSStudioEditorInspector = (() => {
             markup+=field('Próg startu animacji przy braku encji (°C)','burner_on_temp',obj.burner_on_temp,'number',null,'min="20" max="90" step="1"');
             markup+=field('Próg zakończenia animacji (°C)','burner_off_temp',obj.burner_off_temp,'number',null,'min="10" max="89" step="1"');
             markup+='<p class="ss-note">Progi sterują tylko animacją starszej grafiki, nie uruchamiają pompy.</p>';
-          }else if(obj.variant!=='heatpump_modern'&&!(obj.variant==='pellet_modern'&&obj.pellet_test_mode)){
+          }else if(obj.variant!=='heatpump_modern'&&!(obj.variant==='pellet_modern'&&obj.pellet_test_mode&&!automatic)){
             markup+=field(L.burnerEntity,'burner_entity',obj.burner_entity,'search',null,'list="ss-entity-list"');
-            markup+=field(L.burnerOnTemp,'burner_on_temp',obj.burner_on_temp,'number',null,'min="20" max="90" step="1"');
-            markup+=field(L.burnerOffTemp,'burner_off_temp',obj.burner_off_temp,'number',null,'min="10" max="89" step="1"');
+            if(!(automatic&&obj.variant==='pellet_modern')){
+              markup+=field(L.burnerOnTemp,'burner_on_temp',obj.burner_on_temp,'number',null,'min="20" max="90" step="1"');
+              markup+=field(L.burnerOffTemp,'burner_off_temp',obj.burner_off_temp,'number',null,'min="10" max="89" step="1"');
+            }
           }
         }
         if(obj.type==='solar'){
@@ -10613,6 +10743,7 @@ const HASSStudioDesignerController=(()=>{
     const langs=[['auto',L.automatic],['pl','Polski'],['en','English']];
     const opts=(options,selected)=>options.map(row=>
       '<option value="'+esc(row[0])+'"'+(row[0]===selected?' selected':'')+'>'+esc(row[1])+'</option>').join('');
+    const testBooleanInput=value=>value==='true'?true:value==='false'?false:null;
     const style='<style>'+
       ':host{display:block;color:var(--primary-text-color)}'+
       '.ss-launch{display:flex;gap:10px;align-items:end;flex-wrap:wrap;padding:12px}'+
@@ -11108,9 +11239,10 @@ const HASSStudioDesignerController=(()=>{
       }else{
         if(model.nodes.length>=MAX_NODES)return;
         const n=model.nodes.length;
-        const node={id:freshId('n'),type:kind,x:position?position.x:80+(n%6)*170,y:position?position.y:100+Math.floor(n/6)*170,
+        const emptyTest=this._studioStandalone===true;
+        const node={...(emptyTest?{test_values_version:1}:{}),id:freshId('n'),type:kind,x:position?position.x:80+(n%6)*170,y:position?position.y:100+Math.floor(n/6)*170,
           energy_ports:HASSStudioEnergyTopology.defaultPorts({type:kind,variant:preset}),energy_mode:'auto',energy_fallback_enabled:false,energy_test_configured:false,energy_grid_auto:kind==='power_grid',energy_grid_connected:true,energy_power_entity:'',energy_manual_kw:null,
-           scale:1,readout_scale:1,visual:'warmwasser',variant:registry.isVariant(kind,preset)?preset:registry.defaultVariant(kind),label:'',entity:'',burner_entity:'',burner_mode:'auto',solid_fuel:'wood',pellet_level_entity:'',pellet_level_manual:false,pellet_level_test:80,pellet_alarm_pct:20,pellet_test_mode:false,pellet_manual_state:'burning',pellet_manual_temperature:65,pellet_manual_power_unit:'%',pellet_manual_power:65,pellet_manual_feeder:false,pellet_manual_alarm:false,pellet_burner_power_entity:'',pellet_feeder_entity:'',pellet_alarm_entity:'',solid_state:'auto',solid_glow:78,hp_power_entity:'',hp_fan_entity:'',hp_max_rpm:1800,hp_glow:65,hp_test_mode:false,hp_manual_kw:0,hp_manual_fan:0,gas_draw_entity:'',gas_glow:62,electric_power_entity:'',electric_load_entity:'',electric_max_kw:8,electric_glow:60,equipment_mode:'live',equipment_test_running:false,equipment_test_speed:1,equipment_test_position:0,pump_entity:'',tank_entity:'',solar_on_delta:6,solar_off_delta:3,burner_on_temp:35,burner_off_temp:32,power_grid:kind==='power_grid'?HASSStudioPowerGrid.defaults():undefined,radiator:kind==='radiator'?HASSStudioRadiator.defaults():undefined,manifold:kind==='manifold'?HASSStudioManifold.defaults():undefined,energy_storage:kind==='energy_storage'?HASSStudioEnergyStorage.defaults():undefined,inverter:kind==='inverter'?HASSStudioInverter.defaults():undefined,ev_charger:kind==='ev_charger'?HASSStudioEVCharger.defaults():undefined,building:kind==='building'?{...HASSStudioBuilding.defaults(),measurement:'aggregate'}:undefined,entities:[],parts:[]};
+           scale:1,readout_scale:1,visual:'warmwasser',variant:registry.isVariant(kind,preset)?preset:registry.defaultVariant(kind),label:'',entity:'',burner_entity:'',burner_mode:'auto',solid_fuel:'wood',pellet_level_entity:'',pellet_level_manual:false,pellet_level_test:emptyTest?null:80,pellet_alarm_pct:20,pellet_test_mode:false,pellet_manual_state:emptyTest?null:'burning',pellet_manual_temperature:emptyTest?null:65,pellet_manual_power_unit:'%',pellet_manual_power:emptyTest?null:65,pellet_manual_feeder:emptyTest?null:false,pellet_manual_alarm:emptyTest?null:false,pellet_burner_power_entity:'',pellet_feeder_entity:'',pellet_alarm_entity:'',solid_state:'auto',solid_glow:78,hp_power_entity:'',hp_fan_entity:'',hp_max_rpm:1800,hp_glow:65,hp_test_mode:false,hp_manual_kw:emptyTest?null:0,hp_manual_fan:emptyTest?null:0,gas_draw_entity:'',gas_glow:62,electric_power_entity:'',electric_load_entity:'',electric_max_kw:8,electric_glow:60,equipment_mode:'live',equipment_test_running:false,equipment_test_speed:1,equipment_test_position:0,pump_entity:'',tank_entity:'',solar_on_delta:6,solar_off_delta:3,burner_on_temp:35,burner_off_temp:32,power_grid:kind==='power_grid'?HASSStudioPowerGrid.defaults(emptyTest):undefined,radiator:kind==='radiator'?HASSStudioRadiator.defaults(emptyTest):undefined,manifold:kind==='manifold'?HASSStudioManifold.defaults(emptyTest):undefined,energy_storage:kind==='energy_storage'?HASSStudioEnergyStorage.defaults(emptyTest):undefined,inverter:kind==='inverter'?HASSStudioInverter.defaults(emptyTest):undefined,ev_charger:kind==='ev_charger'?HASSStudioEVCharger.defaults(emptyTest):undefined,building:kind==='building'?{...HASSStudioBuilding.defaults(emptyTest),measurement:'aggregate'}:undefined,entities:[],parts:[]};
         // New v1 inverter/EV ports reference the body, not the legacy extra panel.
         if(this._studioStandalone&&['inverter','ev_charger'].includes(node.type))
           node.energy_port_frame=HASSStudioElectricalGeometry.bodyFrame(node);
@@ -11367,7 +11499,8 @@ const HASSStudioDesignerController=(()=>{
          model.energy_balance.scenario='hybrid';
          obj.energy_test_configured=true;
        }else if(selection.type==='node'&&key==='energy_manual_w'){
-         obj.energy_manual_kw=val===''?null:clamp(val,0,10000000,0)/1000;
+         const watts=obj.test_values_version===1?HASSStudioHA.testNumber(val,0,10000000):val===''?null:clamp(val,0,10000000,0);
+         obj.energy_manual_kw=watts===null?null:watts/1000;
          obj.energy_test_configured=true;
        }else if(selection.type==='node'&&key==='energy_fallback_enabled'){
          obj.energy_fallback_enabled=val==='true';obj.energy_test_configured=true;
@@ -11380,7 +11513,7 @@ const HASSStudioDesignerController=(()=>{
         }else if(selection.type==='node'&&key==='energy_power_entity'){
          obj.energy_power_entity=validEntity(val)?val:'';
        }else if(selection.type==='node'&&key==='energy_manual_kw'){
-         obj.energy_manual_kw=val===''?null:clamp(val,0,10000,0);obj.energy_test_configured=true;
+         obj.energy_manual_kw=obj.test_values_version===1?HASSStudioHA.testNumber(val,0,10000):val===''?null:clamp(val,0,10000,0);obj.energy_test_configured=true;
        }else if(selection.type==='node'&&key==='energy_role'){
         obj.energy_role=HASSStudioEnergyTopology.role(val);
       }else if(selection.type==='node'&&key.startsWith('energy_port_')){
@@ -11417,7 +11550,7 @@ const HASSStudioDesignerController=(()=>{
         else if(['show_readout','window_glow'].includes(k))c[k]=val==='true';
         else if(k==='readout_scale')c[k]=clamp(val,40,150,100)/100;
         else if(k==='power_kw'){HASSStudioBuilding.setManualPower(obj,val);obj.energy_test_configured=true;}
-        else if(k==='daily_kwh')c[k]=clamp(val,0,1000000,0);
+        else if(k==='daily_kwh')c[k]=c.test_values_version===1?HASSStudioHA.testNumber(val,0,1000000):clamp(val,0,1000000,0);
       }else if(obj.type==='ev_charger'&&key.startsWith('ev_')){
         const e=obj.ev_charger=obj.ev_charger||HASSStudioEVCharger.defaults(),k=key.slice(3);
         if(obj.legacy_panel_migrated===true&&HASSStudioReadoutInteraction.enabled(this._config)&&
@@ -11428,10 +11561,10 @@ const HASSStudioDesignerController=(()=>{
           }
         }else if(k.startsWith('manual_')){
           const name=k.slice(7);e.manual=e.manual||{};
-          if(name==='status')e.manual.status=['charging','ready','disconnected','fault'].includes(val)?val:'ready';
-          else if(name==='alarm')e.manual.alarm=val==='true';
-          else if(name==='power'){e.manual.power=val.trim()===''?null:clamp(val,-500,500,null);obj.energy_test_configured=true;}
-          else if(name==='session_energy')e.manual.session_energy=clamp(val,0,100000,0);
+          if(name==='status')e.manual.status=['charging','ready','disconnected','fault'].includes(val)?val:e.test_values_version===1?null:'ready';
+          else if(name==='alarm')e.manual.alarm=e.test_values_version===1?testBooleanInput(val):val==='true';
+          else if(name==='power'){e.manual.power=e.test_values_version===1?HASSStudioHA.testNumber(val,-500,500):val.trim()===''?null:clamp(val,-500,500,null);obj.energy_test_configured=true;}
+          else if(name==='session_energy')e.manual.session_energy=e.test_values_version===1?HASSStudioHA.testNumber(val,0,100000):clamp(val,0,100000,0);
         }else if(k==='mode')e.mode=val==='manual'?'manual':'live';
         else if(k==='phases')e.phases=val==='1'?1:3;
         else if(k==='power_threshold_w')e.power_threshold_w=clamp(val,0,1000,30);
@@ -11452,15 +11585,18 @@ const HASSStudioDesignerController=(()=>{
           if(f==='ac_power'){
             c.manual_enabled=c.manual_enabled||{};
             c.manual_enabled.ac_power=val.trim()!=='';
-            c.manual[f]=val.trim()===''?null:clamp(val,-500,500,0);
+            c.manual[f]=c.test_values_version===1?HASSStudioHA.testNumber(val,-500,500):val.trim()===''?null:clamp(val,-500,500,0);
+            if(c.test_values_version===1)c.manual_enabled.ac_power=c.manual[f]!==null;
             obj.energy_test_configured=c.manual_enabled.ac_power;
           }
           if(f==='temperature'||f==='status'||f==='alarm'){
             c.manual_enabled=c.manual_enabled||{};
             c.manual_enabled[f]=val.trim()!=='';
             const definition=HASSStudioDeviceParameters.inverter.core[f];
-            c.manual[f]=HASSStudioDeviceParameters.inverter.manualValue(
-              definition,f==='alarm'?val==='true':val);
+            c.manual[f]=c.test_values_version===1?
+              HASSStudioDeviceParameters.inverter.optionalManualValue(definition,f==='alarm'?testBooleanInput(val):val):
+              HASSStudioDeviceParameters.inverter.manualValue(definition,f==='alarm'?val==='true':val);
+            if(c.test_values_version===1)c.manual_enabled[f]=c.manual[f]!==null;
           }
         }else if(k==='ac_input_unit'){
           c.ac_input_unit=['auto','W','kW','MW'].includes(val)?val:'auto';
@@ -11480,7 +11616,7 @@ const HASSStudioDesignerController=(()=>{
           if(match&&Number(match[1])<12){
             const i=Number(match[1]);
             c.inputs=c.inputs||[];
-            if(!c.inputs[i])c.inputs[i]=HASSStudioInverter.defaultInput(i);
+            if(!c.inputs[i])c.inputs[i]=HASSStudioInverter.defaultInput(i,c.test_values_version===1);
             const q=c.inputs[i],fieldName=match[2];
             if(fieldName==='name')q.name=val.slice(0,12);
             else if(fieldName==='visible')q.visible=val==='true';
@@ -11526,8 +11662,8 @@ const HASSStudioDesignerController=(()=>{
           }
         }else if(k.startsWith('manual_')){
           const name=k.slice(7);c.manual=c.manual||{};
-          if(name==='soc')c.manual.soc=clamp(val,0,100,75);
-          if(name==='power')c.manual.power=val.trim()===''?null:clamp(val,-500,500,null);
+          if(name==='soc')c.manual.soc=c.test_values_version===1?HASSStudioHA.testNumber(val,0,100):clamp(val,0,100,75);
+          if(name==='power')c.manual.power=c.test_values_version===1?HASSStudioHA.testNumber(val,-500,500):val.trim()===''?null:clamp(val,-500,500,null);
         }else if(k==='max_charge_kw'||k==='max_discharge_kw'){
           c[k]=val.trim()===''?null:clamp(val,0,500,0);
         }else if(k==='display_scale')c.display_scale=clamp(val,40,150,100)/100;
@@ -11553,8 +11689,8 @@ const HASSStudioDesignerController=(()=>{
          else if(k==='mirror_horizontal')c.mirror_horizontal=val==='true';
         else if(k==='mode')c.mode=val==='manual'?'manual':'live';
         else if(['temperature_entity','valve_entity'].includes(k))c[k]=validEntity(val)?val:'';
-        else if(k==='manual_temperature')c[k]=clamp(val,-40,150,55);
-        else if(k==='manual_open')c[k]=clamp(val,0,100,42);
+        else if(k==='manual_temperature')c[k]=c.test_values_version===1?HASSStudioHA.testNumber(val,-40,150):clamp(val,-40,150,55);
+        else if(k==='manual_open')c[k]=c.test_values_version===1?HASSStudioHA.testNumber(val,0,100):clamp(val,0,100,42);
       }else if(obj.type==='manifold'&&key.startsWith('mf_')){
         const c=obj.manifold=obj.manifold||HASSStudioManifold.defaults();
         const k=key.slice(3);
@@ -11569,12 +11705,16 @@ const HASSStudioDesignerController=(()=>{
             const index=Number(hit[1]);
             if(index<40){
               c.circuits=c.circuits||[];
-              if(!c.circuits[index])c.circuits[index]=HASSStudioManifold.defaultCircuit(index);
+              if(!c.circuits[index])c.circuits[index]=HASSStudioManifold.defaultCircuit(index,c.test_values_version===1);
               const item=c.circuits[index],name=hit[2];
               if(name==='display'||name==='actuator')item[name]=val==='true';
               else if(name==='display_scale')item.display_scale=clamp(val,40,150,100)/100;
               else if(name.startsWith('entity_')){item.entities=item.entities||{};item.entities[name.slice(7)]=validEntity(val)?val:'';}
-              else if(name.startsWith('manual_'))item[name.slice(7)]=clamp(val,-40,150,0);
+              else if(name.startsWith('manual_')){
+                const field=name.slice(7);
+                const [min,max]={tempOut:[-30,120],tempReturn:[-30,120],flow:[0,8],open:[0,100]}[field];
+                item[field]=c.test_values_version===1?HASSStudioHA.testNumber(val,min,max):clamp(val,-40,150,0);
+              }
             }
           }
         }
@@ -11589,7 +11729,7 @@ const HASSStudioDesignerController=(()=>{
         }else if(k.startsWith('manual_')){
           const name=k.slice(7);
           if([...HASSStudioPowerGrid.FIELDS,'grid_status','voltage_alarm','phase_loss'].includes(name)){
-            g.manual=g.manual||{};g.manual[name]=val.trim()===''?null:clamp(val,-10000,10000,null);
+            g.manual=g.manual||{};g.manual[name]=g.test_values_version===1?HASSStudioHA.testNumber(val,-10000,10000):val.trim()===''?null:clamp(val,-10000,10000,null);
           }
         }else if(k.startsWith('extra_')){
           const name=k.slice(6);
@@ -11626,13 +11766,15 @@ const HASSStudioDesignerController=(()=>{
       }else if(['x','y','scale','width','solid_glow','gas_glow','electric_glow','electric_max_kw','hp_glow','hp_max_rpm','hp_manual_kw','hp_manual_fan','pellet_level_test','pellet_alarm_pct','pellet_manual_temperature','pellet_manual_power','flow_speed','burner_on_temp','burner_off_temp','solar_on_delta','solar_off_delta'].includes(key)){
         const min={scale:0.5,width_scale:0.5,height_scale:0.5,width:3,solid_glow:0,gas_glow:0,electric_glow:0,electric_max_kw:0.1,hp_glow:0,hp_max_rpm:100,hp_manual_kw:0,hp_manual_fan:0,pellet_level_test:0,pellet_alarm_pct:0,pellet_manual_temperature:-40,pellet_manual_power:0,flow_speed:0.35,burner_on_temp:20,burner_off_temp:10,solar_on_delta:1,solar_off_delta:0};
         const max={scale:2.4,width_scale:2.4,height_scale:2.4,width:14,solid_glow:100,gas_glow:100,electric_glow:100,electric_max_kw:100,hp_glow:100,hp_max_rpm:20000,hp_manual_kw:500,hp_manual_fan:100,pellet_level_test:100,pellet_alarm_pct:100,pellet_manual_temperature:150,pellet_manual_power:obj.pellet_manual_power_unit==='kW'?500:100,flow_speed:5,burner_on_temp:90,burner_off_temp:89,solar_on_delta:40,solar_off_delta:39,x:W,y:H};
-        obj[key]=clamp(val,min[key]??0,max[key],obj[key]);if(key==='hp_manual_kw')obj.energy_test_configured=true;
+        const optional=obj.test_values_version===1&&['hp_manual_kw','hp_manual_fan','pellet_level_test','pellet_manual_temperature','pellet_manual_power'].includes(key);
+        obj[key]=optional?HASSStudioHA.testNumber(val,min[key],max[key]):clamp(val,min[key]??0,max[key],obj[key]);
+        if(key==='hp_manual_kw')obj.energy_test_configured=true;
       }else if(['label','variant','color','entity','visual','flow_mode','flow_direction','flow_entity','pellet_level_entity','pellet_level_manual','pellet_test_mode','pellet_manual_state','pellet_manual_power_unit','pellet_manual_feeder','pellet_manual_alarm','pellet_burner_power_entity','pellet_feeder_entity','pellet_alarm_entity','burner_entity','gas_draw_entity','electric_power_entity','electric_load_entity','hp_power_entity','hp_fan_entity','hp_test_mode','burner_mode','solid_fuel','solid_state','pump_entity','tank_entity','cap_start','cap_end','flow_power_mode','flow_pattern','flow_power_direction','flow_power_entity'].includes(key)){
         if(['entity','flow_entity','pellet_level_entity','pellet_burner_power_entity','pellet_feeder_entity','pellet_alarm_entity','burner_entity','gas_draw_entity','electric_power_entity','electric_load_entity','hp_power_entity','hp_fan_entity','pump_entity','tank_entity'].includes(key))obj[key]=validEntity(val)?val:'';
         else if(key==='pellet_level_manual')obj.pellet_level_manual=val==='true';
-        else if(['pellet_test_mode','pellet_manual_feeder','pellet_manual_alarm'].includes(key))obj[key]=val==='true';
-        else if(key==='pellet_manual_state')obj.pellet_manual_state=['off','ignition','burning','embers'].includes(val)?val:'burning';
-        else if(key==='pellet_manual_power_unit'){obj.pellet_manual_power_unit=val==='kW'?'kW':'%';obj.pellet_manual_power=Math.min(obj.pellet_manual_power,obj.pellet_manual_power_unit==='%'?100:500);}
+        else if(['pellet_test_mode','pellet_manual_feeder','pellet_manual_alarm'].includes(key))obj[key]=obj.test_values_version===1&&key!=='pellet_test_mode'?testBooleanInput(val):val==='true';
+        else if(key==='pellet_manual_state')obj.pellet_manual_state=['off','ignition','burning','embers'].includes(val)?val:obj.test_values_version===1?null:'burning';
+        else if(key==='pellet_manual_power_unit'){obj.pellet_manual_power_unit=val==='kW'?'kW':'%';if(obj.test_values_version!==1||obj.pellet_manual_power!==null)obj.pellet_manual_power=Math.min(obj.pellet_manual_power,obj.pellet_manual_power_unit==='%'?100:500);}
         else if(key==='hp_test_mode')obj.hp_test_mode=val==='true';
         else if(key==='burner_mode')obj.burner_mode=['auto','on','off'].includes(val)?val:'auto';
         else if(key==='solid_fuel')obj.solid_fuel=val==='coal'?'coal':'wood';
