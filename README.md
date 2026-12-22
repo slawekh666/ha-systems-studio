@@ -41,7 +41,17 @@ Installed development build: **0.4.130-dev**.
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: a713eb30c10c176641c57323dcbb99a11fd30354 -->
+<!-- HASS-STUDIO-SOURCE: 4c3574f2606c35dcb5708b63178ed5d0e004eac0 -->
+
+### 0.4.130-dev — od 0.4.130-dev
+
+**Dokumentacja, testy i narzędzia**
+- audit source resolution and define 19F migration gates
+
+**Do przetestowania ręcznie w Home Assistant**
+- Brak zmian w kodzie karty; nie jest wymagany nowy odbiór funkcjonalny HA.
+
+---
 
 ### 0.4.130-dev — od 0.4.129-dev
 
