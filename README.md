@@ -36,12 +36,24 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.129-dev**.
+Installed development build: **0.4.130-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 0466f39e979cd291a5d9e66c4d70af2d3cba37f8 -->
+<!-- HASS-STUDIO-SOURCE: a713eb30c10c176641c57323dcbb99a11fd30354 -->
+
+### 0.4.130-dev — od 0.4.129-dev
+
+**Nowe funkcje**
+- unify distribution board inspector and readouts (19E)
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Porównać bilans AC/DC oraz kierunki przepływów z poprzednią wersją.
+
+---
 
 ### 0.4.129-dev — od 0.4.125-dev
 

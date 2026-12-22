@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.129-dev';
+const VERSION = '0.4.130-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.129-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.130-dev'});
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -5684,9 +5684,12 @@ const HASSStudioEnergyBalance=(()=>{
       const entries=g.devices;
       adjustBuildings(g,src,topology,nodesById,warnings,config.tolerance_kw);
       // Stage 07A: isolate the visual grid boundary, never actuate hardware.
-      const boards=allNodes.filter(n=>n.type==='distribution_board'&&
-        n.energy_grid_connected===false&&[...g.ports].some(k=>k.startsWith(n.id+':')));
       const grids=entries.filter(e=>e.role==='grid');
+      // A boundary switch is meaningful only on a network with a grid
+      // participant. Independent buses without a grid retain their balance.
+      const boards=grids.length?allNodes.filter(n=>n.type==='distribution_board'&&
+        n.energy_grid_connected===false&&HASSStudioEnergyTopology.ports(n)
+          .some(p=>g.ports.has(HASSStudioEnergyTopology.busKey(n.id,p)))):[];
       if(boards.length)for(const e of grids){
         e.injection_kw=0;e.source='calculated';e.mode='device';
       }
@@ -5726,7 +5729,9 @@ const HASSStudioEnergyBalance=(()=>{
           sum+Math.max(0,e.injection_kw),0));
         const exportKw=Math.min(Math.max(0,net),export_cap_kw);
         unaccounted_kw=round(Math.max(0,net-exportKw));
-        if(grids.length===1&&grids[0].source!=='measured'){
+        // The disconnected boundary was already fixed to zero above.
+        // Export accounting must not restore import to cover a local deficit.
+        if(grids.length===1&&!boards.length&&grids[0].source!=='measured'){
           grids[0].injection_kw=net<0?-net:-exportKw;
           grids[0].source='calculated';grids[0].mode='device';
         }
@@ -7553,8 +7558,12 @@ const HASSStudioReadoutResolver=(()=>{
         if(automatic||def.legacy)parameter.push([key,label(def.label,def.labelEn,language)+(def.unit?' ('+def.unit+')':'')]);
       }
     }
+    // A passive junction has no own injection. Keep the saved metric
+    // resolvable for old drafts, but do not offer it as a new board reading.
+    const passiveBoard=node.type==='distribution_board'&&
+      ['junction','meter','neutral'].includes(topology.node(node).role);
     const calculated=topology.ports(node).length?
-      [['node.injection_kw',label('Moc w bilansie (ze znakiem)','Signed balance injection',language)],
+      [...(passiveBoard?[]:[['node.injection_kw',label('Moc w bilansie (ze znakiem)','Signed balance injection',language)]]),
        ...Object.entries(networkNames).map(([key,pair])=>['network.'+key,named(pair)])]:[];
     return {parameter,calculated};
   };
@@ -8888,7 +8897,8 @@ const HASSStudioCanvas = (() => {
       const history=universal&&!editable;
       // A multi-metric device must not inherit a different sensor from its outer group.
       const independent=history&&(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernElectric||modernGas||(node.type==='tank'&&node.variant==='modular'));
-      const primary=history?HASSStudioHA.entityId(node.entity):node.entity;
+      const migratedPrimary=(powerGrid||distributionBoard)&&universal&&node.legacy_panel_migrated===true;
+      const primary=migratedPrimary?'':history?HASSStudioHA.entityId(node.entity):node.entity;
       const ent=primary&&!independent?' data-more="'+esc(primary)+'"':'';
       const generic=independent&&primary?' data-more="'+esc(primary)+'"':'';
       const outline=HASSStudioDeviceGeometry.outline(node,universal);
@@ -8905,7 +8915,7 @@ const HASSStudioCanvas = (() => {
         displayMarkup+
         (editable&&active?'<rect class="ss-selection" x="'+outline.x+'" y="'+outline.y+'" width="'+outline.width+'" height="'+outline.height+'" rx="8" fill="none" stroke="#52bfff" stroke-dasharray="5 4" stroke-width="1.6" pointer-events="none"/>':'')+
         '<g transform="translate('+(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernGas||modernElectric||modernFireplace?outline.centerX:60)+' '+outline.labelY+') scale('+(1/node.scale)+')"><text text-anchor="middle" fill="var(--primary-text-color,#e5eef5)" font-size="12">'+name+'</text></g>'+
-        ((reading||history&&primary)&&!tallBoiler&&!(powerGrid&&universal&&node.legacy_panel_migrated===true)?'<g transform="translate(60 '+outline.readingY+') scale('+(1/node.scale)+')"><text'+generic+' text-anchor="middle" font-size="11" fill="#7ed3ef">'+esc(reading||'—')+'</text></g>':'')+
+        ((reading||history&&primary)&&!tallBoiler&&!migratedPrimary?'<g transform="translate(60 '+outline.readingY+') scale('+(1/node.scale)+')"><text'+generic+' text-anchor="middle" font-size="11" fill="#7ed3ef">'+esc(reading||'—')+'</text></g>':'')+
         '</g>';
     }).join('');
     const readouts=HASSStudioReadoutRenderer.render(config,renderContext,language,graphicsState,editable,selected);
@@ -10178,6 +10188,43 @@ const HASSStudioEditorInspector = (() => {
         }
         markup+=sect('grid-data',t('2. Dane urządzenia','2. Device data'),'mdi:chart-line',readings);
         markup+=sect('grid-ports',t('3. Porty AC/DC i połączenia','3. AC/DC ports and connections'),'mdi:connection',portEditor(obj));
+      }else if(selection.type==='node'&&obj.type==='distribution_board'&&
+        editor._config?.editor_version===1&&editor._config?.layout_mode==='custom'){
+        const t=(pl,en)=>lang==='en'?en:pl;
+        markup+='<div class="ss-inspector-heading">'+sectionIcon('mdi:electrical-services')+
+          '<span>'+esc(obj.label||deviceName)+'</span></div>';
+        const geometry=HASSStudioDistributionBoard.geometry(obj);
+        const box=[geometry.x-8,geometry.y-8,geometry.width+16,geometry.height+24].join(' ');
+        const basics=field(t('Nazwa rozdzielni','Distribution board name'),'label',obj.label)+
+          '<div class="ss-preview"><svg viewBox="'+box+'" width="120" height="120">'+
+          HASSStudioDistributionBoard.render(obj)+'</svg></div>'+
+          field(t('Skala urządzenia','Device scale'),'scale',obj.scale,'range',null,'min="0.5" max="2.4" step="0.1"')+
+          '<div class="ss-row">'+field('X','x',obj.x,'number')+field('Y','y',obj.y,'number')+'</div>';
+        markup+=sect('board-basics',t('1. Podstawowe ustawienia i wygląd','1. Basic settings and appearance'),'mdi:tune-variant',basics,true);
+        const networkSettings=field(t('Przyłącze sieci — model','Grid connection — model'),'energy_grid_connected',
+          obj.energy_grid_connected!==false?'true':'false','text',[
+            ['true',t('Podłączone','Connected')],['false',t('Odłączone','Disconnected')]])+
+          '<p class="ss-note">'+esc(t('Zmienia wyłącznie wymianę z siecią w bilansie schematu. Nie steruje fizycznym rozłącznikiem ani portami.',
+            'Changes grid exchange in the layout balance only. Does not operate physical switches or ports.'))+'</p>';
+        const balance=(context?.energyFlow||HASSStudioEnergyFlow.resolve(model,editor._hass,true)).balance;
+        const portKeys=new Set(HASSStudioEnergyTopology.ports(obj).map(p=>HASSStudioEnergyTopology.busKey(obj.id,p)));
+        const networks=(balance?.networks||[]).filter(net=>(net.port_keys||[]).some(key=>portKeys.has(key)));
+        const states={
+          balanced:t('Bilans prawidłowy','Balanced'),unbalanced:t('Pomiary sprzeczne','Conflicting readings'),
+          insufficient:t('Brak danych','Missing data'),invalid:t('Nieprawidłowe dane','Invalid readings'),
+          no_devices:t('Brak źródeł i odbiorników','No sources or loads'),
+          unaccounted:t('Nierozliczona produkcja','Unaccounted generation'),
+          dc_converter_missing:t('Brak modelu konwersji DC','DC conversion model missing')
+        };
+        const status=!balance?.enabled?t('Bilans wyłączony','Balance disabled'):!networks.length?
+          t('Brak podłączonej sieci','No connected network'):null;
+        const details=status?'<p class="ss-note">'+esc(status)+'</p>':networks.map(net=>
+          '<p class="ss-note">'+esc(net.medium.toUpperCase()+' · '+net.id+' · '+(states[net.state]||t('Brak rozstrzygnięcia','Unresolved')))+'</p>').join('');
+        const instructions='<p class="ss-note">'+esc(t(
+          'Dodaj encję HA lub obliczony odczyt konkretnej sieci w sekcji odczytów. Rozdzielnia nie ma własnego pomiaru mocy.',
+          'Add an HA entity or a calculated reading of a specific network in Readouts. The board has no built-in power measurement.'))+'</p>';
+        markup+=sect('board-network',t('2. Przyłącze i bilans','2. Grid connection and balance'),'mdi:flash',networkSettings+details+instructions);
+        markup+=sect('board-ports',t('3. Porty AC/DC i połączenia','3. AC/DC ports and connections'),'mdi:connection',portEditor(obj));
       }else{
       markup+='<div class="ss-inspector-heading">'+sectionIcon(selection.type==='connection'?(obj.type==='electric'?'mdi:power-plug':'mdi:pipe'):(registry.categoryIcons[registry.resolve(obj.type,obj.variant)?.category]||'mdi:cube-outline'))+
         '<span>'+esc(obj.label||deviceName)+'</span></div>'+
@@ -11159,6 +11206,53 @@ const HASSStudioReadoutMigration=(()=>{
       }}];
     });
   };
+  // Shared conversion of historic generic sensors; device adapters supply
+  // their own placement. Existing direct readouts always retain their settings.
+  const appendGeneric=(raw,node,rows,{prefix,readingY,position,size,align})=>{
+    const direct=new Set((raw.readouts||[]).filter(r=>r.source?.kind==='entity').map(r=>r.source.entity_id));
+    // A generic primary sensor was drawn below the old device. Move it into
+    // the same universal layer, unless the user already has its own readout.
+    const primary=HASSStudioHA.entityId(raw.entity),hasPrimary=typeof raw.entity==='string'&&raw.entity.trim()!=='';
+    if(hasPrimary&&(!primary||!direct.has(primary))){
+      if(primary)direct.add(primary);
+      rows.push({key:prefix+'_primary',readout:{source:{kind:'entity',entity_id:primary},
+        name:primary?'':raw.entity.slice(0,128),
+        position:rowPosition(node,60,readingY),
+        style:{enabled:true,name_size:11,value_size:11,name_placement:'hidden',align:'center'}}});
+    }
+    // Historical generic rows were saved but not drawn by these device renderers.
+    // Keep them as hidden editable universal readouts, not new visible
+    // duplicates. Invalid IDs stay in the untouched legacy payload; the
+    // corresponding hidden readout is safely unbound for manual correction.
+    const saved=raw.entities??[];
+    assert(Array.isArray(saved),'invalid '+prefix+' legacy entity rows');
+    saved.forEach((r,i)=>{
+      assert(record(r),'invalid '+prefix+' legacy entity row '+i);
+      const entityId=HASSStudioHA.entityId(r.entity),name=typeof r.label==='string'?r.label.slice(0,128):'';
+      if(!name&&!r.entity)return;
+      if(entityId&&direct.has(entityId)&&!name)return;
+      if(entityId)direct.add(entityId);
+      rows.push({key:prefix+'_custom_'+i,readout:{
+        source:{kind:'entity',entity_id:entityId},name:name||(!entityId&&typeof r.entity==='string'?r.entity.slice(0,128):''),
+        visible:false,position:position(0),style:{enabled:true,name_size:size,value_size:size,name_placement:'beside',align}
+      }});
+    });
+  };
+  const boardHasLegacy=raw=>raw?.type==='distribution_board'&&(
+    typeof raw.entity==='string'&&raw.entity.trim()!==''||
+    raw.entities!=null&&(!Array.isArray(raw.entities)||raw.entities.length>0));
+  const distributionBoard=(raw,node)=>{
+    if(node.type!=='distribution_board'||!boardHasLegacy(raw))return null;
+    const geometry=HASSStudioDistributionBoard.geometry(node),rows=[];
+    const position=index=>rowPosition(node,geometry.width+12/node.scale,
+      20+index*24/node.scale);
+    appendGeneric(raw,node,rows,{prefix:'board',readingY:geometry.readingY,
+      position,size:11,align:'left'});
+    rows.filter(r=>r.key!=='board_primary').forEach((r,i)=>{
+      r.readout.position=position(i);
+    });
+    return rows;
+  };
   // 19D: convert only meaningful old grid-panel rows. All native meter
   // bindings and TEST values stay on the device; no copied TEST payload.
   const powerGrid=(raw,node)=>{
@@ -11176,7 +11270,6 @@ const HASSStudioReadoutMigration=(()=>{
       panel.y+29*c.panel_scale;
     const existing=raw.readouts||[];
     const native=new Set(existing.filter(r=>r.source?.kind==='parameter').map(r=>r.source.key));
-    const direct=new Set(existing.filter(r=>r.source?.kind==='entity').map(r=>r.source.entity_id));
     const rows=[];
     const position=index=>rowPosition(node,x,start+index*step/node.scale);
     // Migrate old voltage warning bands into the current unified interval
@@ -11220,33 +11313,8 @@ const HASSStudioReadoutMigration=(()=>{
       add('l'+n+'_a',c['show_l'+n]!==false&&!!c.show_a);
     }
     add('frequency',c.show_extras.includes('frequency'));
-    // A generic primary sensor was drawn below the old grid. Move it into
-    // the same universal layer, unless the user already has its own readout.
-    const primary=HASSStudioHA.entityId(raw.entity),hasPrimary=typeof raw.entity==='string'&&raw.entity.trim()!=='';
-    if(hasPrimary&&(!primary||!direct.has(primary))){
-      if(primary)direct.add(primary);
-      rows.push({key:'grid_primary',readout:{source:{kind:'entity',entity_id:primary},
-        name:primary?'':raw.entity.slice(0,128),
-        position:rowPosition(node,60,geometry.readingY),
-        style:{enabled:true,name_size:11,value_size:11,name_placement:'hidden',align:'center'}}});
-    }
-    // Historical generic rows were saved but not drawn by the grid renderer.
-    // Keep them as hidden editable universal readouts, not new visible
-    // duplicates. Invalid IDs stay in the untouched legacy payload; the
-    // corresponding hidden readout is safely unbound for manual correction.
-    const saved=raw.entities||[];
-    assert(Array.isArray(saved),'invalid grid legacy entity rows');
-    saved.forEach((r,i)=>{
-      assert(record(r),'invalid grid legacy entity row '+i);
-      const entityId=HASSStudioHA.entityId(r.entity),name=typeof r.label==='string'?r.label.slice(0,128):'';
-      if(!name&&!r.entity)return;
-      if(entityId&&direct.has(entityId)&&!name)return;
-      if(entityId)direct.add(entityId);
-      rows.push({key:'grid_custom_'+i,readout:{
-        source:{kind:'entity',entity_id:entityId},name:name||(!entityId&&typeof r.entity==='string'?r.entity.slice(0,128):''),
-        visible:false,position:position(0),style:{enabled:true,name_size:size,value_size:size,name_placement:'beside',align:left?'right':'left'}
-      }});
-    });
+    appendGeneric(raw,node,rows,{prefix:'grid',readingY:geometry.readingY,
+      position,size,align:left?'right':'left'});
     // Compact the visible stack first, with hidden rows after it so enabling
     // them later does not cover an already migrated metric. The generic
     // primary sensor keeps its old baseline except for a bottom-panel stack
@@ -11263,7 +11331,7 @@ const HASSStudioReadoutMigration=(()=>{
     }
     return rows;
   };
-  return Object.freeze({prepare,rowPosition,inverter,evCharger,powerGrid});
+  return Object.freeze({prepare,rowPosition,inverter,evCharger,powerGrid,distributionBoard,boardHasLegacy});
 })();
 
 
@@ -11348,7 +11416,8 @@ const HASSStudioEditorMigration=(()=>{
   const pending=config=>legacyTest(config)||(
     HASSStudioConfigPolicy.usesVersionedViewer(config)&&
     Array.isArray(config.studio_layout?.nodes)&&config.studio_layout.nodes.some(n=>
-      n&&['inverter','ev_charger','power_grid'].includes(n.type)&&n.legacy_panel_migrated!==true));
+      n&&n.legacy_panel_migrated!==true&&
+      (['inverter','ev_charger','power_grid'].includes(n.type)||HASSStudioReadoutMigration.boardHasLegacy(n))));
   // Editor-created normalized nodes can contain undefined optional properties.
   // Omit only those JS object properties which have no YAML/JSON representation.
   // Reject accessors, cycles, non-JSON values and sparse/undefined array entries.
@@ -11382,7 +11451,8 @@ const HASSStudioEditorMigration=(()=>{
     }
     const result=HASSStudioReadoutMigration.prepare(versioned,{
       inverter:HASSStudioReadoutMigration.inverter,ev_charger:HASSStudioReadoutMigration.evCharger,
-      power_grid:HASSStudioReadoutMigration.powerGrid
+      power_grid:HASSStudioReadoutMigration.powerGrid,
+      distribution_board:HASSStudioReadoutMigration.distributionBoard
     });
     if(!result.ok)throw new Error(result.reason);
     return result.config;
@@ -11550,8 +11620,8 @@ const HASSStudioDesignerController=(()=>{
       '<button type="button" id="ss-open">'+esc(L.open)+'</button></div>'+
       (this._studioStandalone?(pendingReadouts()?('<section class="ss-migration">'+
         '<div class="ss-migration-text">'+(pickLang(this._config,this._hass)==='en'
-          ?'This project has historical inverter, EV or grid readouts. Update them before editing; save the card in Home Assistant to keep changes, or cancel to discard them.'
-          :'Projekt zawiera historyczne odczyty falownika, EV lub słupa. Przenieś je przed edycją. Zapisz kartę w Home Assistant, aby zachować zmiany, lub anuluj.')+
+          ?'This project has historical device readouts. Update them before editing; save the card in Home Assistant to keep changes, or cancel to discard them.'
+          :'Projekt zawiera historyczne odczyty urządzeń. Przenieś je przed edycją. Zapisz kartę w Home Assistant, aby zachować zmiany, lub anuluj.')+
         '</div><button type="button" id="ss-migrate">'+(pickLang(this._config,this._hass)==='en'
           ?'Update device readouts':'Przenieś odczyty urządzeń')+
         '</button><div id="ss-migrate-status" role="status" aria-live="polite"></div></section>'):''):('<section class="ss-migration" aria-label="Migracja projektanta">'+
@@ -11940,7 +12010,7 @@ const HASSStudioDesignerController=(()=>{
         // New v1 inverter/EV/grid ports reference the body, not the legacy extra panel.
         if(this._studioStandalone&&['inverter','ev_charger','power_grid'].includes(node.type))
           node.energy_port_frame=HASSStudioElectricalGeometry.bodyFrame(node);
-        if(['inverter','ev_charger','power_grid'].includes(node.type)&&HASSStudioReadoutInteraction.enabled(this._config)){
+        if(['inverter','ev_charger','power_grid','distribution_board'].includes(node.type)&&HASSStudioReadoutInteraction.enabled(this._config)){
           node.legacy_panel_migrated=true;node.readouts=[];
         }
         if(HASSStudioEnergyTopology.electricalType(node))model.energy_balance.enabled=true;
@@ -12175,6 +12245,8 @@ const HASSStudioDesignerController=(()=>{
       const model=get(),obj=selectedObject(model);if(!obj)return;
       const index=Number(el.dataset.index);
       const val=el.value;
+      if(selection.type==='node'&&obj.type==='distribution_board'&&HASSStudioReadoutInteraction.enabled(this._config)&&
+        ['entity','multiEntity','multiLabel'].includes(key))return;
       if(selection.type==='connection'&&key.startsWith('style_')){
         const attr=key.slice(6),s=obj.style;
         if(attr==='width')s.width=clamp(val,2,14,s.width);
@@ -12201,6 +12273,7 @@ const HASSStudioDesignerController=(()=>{
        }else if(selection.type==='node'&&key==='energy_grid_auto'){
          obj.energy_grid_auto=val==='true';
         }else if(selection.type==='node'&&key==='energy_grid_connected'&&obj.type==='distribution_board'){
+          if(!['true','false'].includes(val))return;
           obj.energy_grid_connected=val==='true';
        }else if(selection.type==='node'&&key==='energy_power_unit'){
           obj.energy_power_unit=['auto','W','kW','MW'].includes(val)?val:'auto';
@@ -12721,7 +12794,10 @@ const HASSStudioDesignerController=(()=>{
         if(removed?.id===selectedPartId){selectedPartId=obj.parts[Math.min(index,obj.parts.length-1)]?.id||null;expandedPartId=selectedPartId;}
       }
       else if(button.hasAttribute('data-delete-accessory'))obj.accessories.splice(index,1);
-      else if(button.hasAttribute('data-delete-entity'))obj.entities.splice(index,1);
+      else if(button.hasAttribute('data-delete-entity')){
+        if(obj.type==='distribution_board'&&HASSStudioReadoutInteraction.enabled(this._config))return;
+        obj.entities.splice(index,1);
+      }
       else if(button.dataset.addPart){
         if(obj.parts.length>=40)return;
         const kind=obj.type==='solar'?'sensor':button.dataset.addPart;
@@ -12734,6 +12810,7 @@ const HASSStudioDesignerController=(()=>{
         if(selection.type!=='connection'||obj.type!=='hydraulic'||obj.accessories.length>=20)return;
         obj.accessories.push({id:freshId('a'),type:button.dataset.addAccessory,label:'',position:50,entity:'',mode:'live',test_running:false,test_speed:1,test_position:0});
       }else if(button.dataset.action==='entity'){
+        if(obj.type==='distribution_board'&&HASSStudioReadoutInteraction.enabled(this._config))return;
         if(obj.entities.length>=20)return;
         obj.entities.push({label:'',entity:''});
       }else if(button.dataset.action==='bend'){
