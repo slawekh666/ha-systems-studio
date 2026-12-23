@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.136-dev';
+const VERSION = '0.4.137-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.136-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.137-dev'});
 
 /* One independent observation-selection policy. Adapters supply already
  * eligible candidates for the same metric and scope (units, ranges, input
@@ -10059,32 +10059,19 @@ const HASSStudioReadoutInspector=(()=>{
     if(!owner||!raw||typeof path!=='string')return null;
     const next=model.preserveList([raw])[0],e=model.effective(raw),s=e.source;
     const root=path.split('.')[0];
-    if(root==='source'&&s.kind==='automatic')return explicitSourceEdit(owner,next,s,path,value,reading);
+    if(root==='source'){
+      if(s.kind==='automatic')return explicitSourceEdit(owner,next,s,path,value,reading);
+      // 19F.5C: legacy independent bindings are read-only until explicit
+      // migration. Native mirrors can still select a device parameter.
+      if(s.kind!=='parameter'||path!=='source.key')return null;
+    }
     if(root==='color_scale')return editScale(next,e,path,value,checked);
     if(root==='value_colors')return editIntervals(next,e,path,value,checked,reading);
     let v=value,valid=false;
     if(path==='visible'){v=checked;valid=boolean(v);}
     else if(path==='name')valid=text(v,128);
-    else if(path==='source.kind'){
-      if(!choice(v,['entity','parameter','calculated']))return null;
-      if(v===s.kind)return next;
-      const key=resolver.catalog(owner)[v]?.[0]?.[0];
-      if(v!=='entity'&&!key)return null;
-      const source={...next.source,kind:v};
-      for(const k of ['key','entity_id','network_id','port_id'])delete source[k];
-      if(v==='entity')source.entity_id='';else source.key=key;
-      next.source=source;
-      return next;
-    }else if(path==='source.entity_id'){
-      valid=s.kind==='entity'&&typeof v==='string'&&(v===''||!!HASSStudioHA.entityId(v));
-    }else if(path==='source.key'){
-      valid=s.kind!=='entity'&&resolver.catalog(owner)[s.kind].some(([key])=>key===v);
-    }else if(path==='source.port_id'){
-      valid=s.kind==='calculated'&&(v===''||HASSStudioEnergyTopology.ports(owner).some(p=>p.id===v));
-      if(valid){if(v==='')delete next.source.port_id;else next.source.port_id=v;return next;}
-    }else if(path==='source.network_id'){
-      valid=s.kind==='calculated'&&text(v,256);
-      if(valid){if(v==='')delete next.source.network_id;else next.source.network_id=v;return next;}
+    else if(path==='source.key'){
+      valid=resolver.catalog(owner).parameter.some(([key])=>key===v);
     }else if(path==='position.mode'){
       if(v===e.position.mode)return next;
       const position=HASSStudioReadoutGeometry.switchMode(owner,e.position,v);
@@ -10192,21 +10179,19 @@ const HASSStudioReadoutInspector=(()=>{
         (reading?.historyEntity?note(t('Encja Home Assistant: ','Home Assistant entity: ')+reading.historyEntity):'')+
         sourceButton('owner',t('Ustawienia urządzenia','Device settings'));
     }else{
-      // Keep old source rules until the user expressly accepts conversion.
-      const converted=upgrade(raw),retained=upgrade(raw,true);
-      basic+=note(t('Starszy sposób odczytu — ustawienia pozostają bez zmian do czasu przeniesienia. Po migracji HA ma pierwszeństwo.','Legacy readout — settings remain unchanged until conversion. After conversion HA takes priority.'));
-      if(converted)basic+=sourceButton('upgrade-source',retained?t('Przejdź na nowy tryb bez TEST','Switch to new mode without TEST'):t('Przejdź na HA → TEST → obliczenia','Switch to HA → TEST → calculation'))+
-        (retained?note(t('Poprzedni TEST: ','Previous TEST: ')+String(e.test.value)+(e.test.unit==='auto'||!e.test.unit?'':' '+e.test.unit))+
-          sourceButton('upgrade-source-retain-test',t('Przenieś i włącz zapisany TEST','Convert and enable saved TEST')):
-          note(t('Nieaktywny lub nieprawidłowy TEST nie zostanie włączony.','Inactive or invalid TEST will not be enabled.')));
-      else basic+=note(t('Konfiguracja źródła wymaga ręcznego przeglądu przed migracją.','Review source configuration manually before conversion.'));
-      let legacy=select('source.kind',t('Źródło danych','Data source'),s.kind,options(s.kind,[
-        ['entity',t('Encja Home Assistant','Home Assistant entity')],
-        ...(catalog.parameter.length?[['parameter',t('Parametr urządzenia','Device parameter')]]:[]),
-        ...(catalog.calculated.length?[['calculated',t('Wartość obliczona','Calculated value')]]:[])]));
-      if(s.kind==='entity')legacy+=input('source.entity_id',t('Encja HA','HA entity'),s.entity_id,'search','list="ss-entity-list" autocomplete="off"');
-      else legacy+=select('source.key',t('Parametr','Metric'),s.key,options(s.key,catalog[s.kind]))+scope(s,'source');
-      basic+=section('legacy-source',t('Starsze ustawienia źródła','Legacy source settings'),legacy);
+      // Preserve the saved legacy binding; only explicit conversion can
+      // change its source contract. Do not expose the retired editor.
+      const converted=upgrade(raw);
+      const savedTest=record(raw.test)&&own(raw.test,'value')&&raw.test.value!=null&&
+        (typeof raw.test.value!=='string'||raw.test.value.trim()!=='');
+      const retained=converted&&savedTest?upgrade(raw,true):null;
+      basic+=note(t('Odczyt zachowuje dotychczasowe działanie do czasu migracji. Po migracji HA ma pierwszeństwo.','The readout keeps its previous behavior until conversion. After conversion HA takes priority.'));
+      if(converted){
+        basic+=sourceButton('upgrade-source',retained?t('Przejdź na nowy tryb bez TEST','Switch to new mode without TEST'):t('Przejdź na HA → TEST → obliczenia','Switch to HA → TEST → calculation'));
+        if(retained)basic+=note(t('Poprzedni TEST: ','Previous TEST: ')+String(e.test.value)+(e.test.unit==='auto'||!e.test.unit?'':' '+e.test.unit))+
+          sourceButton('upgrade-source-retain-test',t('Przenieś i włącz zapisany TEST','Convert and enable saved TEST'));
+        else if(savedTest)basic+=note(t('Zapisana wartość TEST zostanie zachowana w konfiguracji, ale nie będzie aktywna po migracji.','The saved TEST value is retained in the configuration, but will not be active after conversion.'));
+      }else basic+=note(t('Konfiguracja źródła wymaga ręcznego przeglądu przed migracją.','Review source configuration manually before conversion.'));
     }
     let markup='<div class="ss-inspector-heading">'+esc(title)+'</div>'+note(t('Odczyt urządzenia: ','Readout of: ')+(owner.label||owner.id))+
       '<button type="button" data-readout-action="owner">'+esc(t('Wróć do urządzenia','Back to device'))+'</button>';
@@ -10434,8 +10419,6 @@ const HASSStudioReadoutInspector=(()=>{
       select('style.name_placement',t('Położenie nazwy','Name placement'),e.style.name_placement,[['above',t('Nad','Above')],['below',t('Pod','Below')],['beside',t('Obok','Beside')],['hidden',t('Ukryta','Hidden')]]):
         (legacyActive(e)?note(t('Włącz Wygląd, aby przenieść ustawienia do nowego modelu.','Enable Appearance to migrate settings to the new model.'))+legacyColors():'')),
       false,e.style.enabled?t('Włączone','Enabled'):t('Wyłączone','Disabled'));
-    // Legacy TEST remains dormant or active according to the old contract.
-    if(s.kind==='entity'&&e.test.enabled)markup+=note(t('Zachowano wcześniejsze dane symulowane w konfiguracji. Nie można już ich edytować w tym panelu.','Previous simulated data is retained in the configuration. It is no longer editable in this panel.'));
 
     const issues=[...new Set([...e.issues,...(reading?.issues||[])])].filter(path=>
       !intervalRules.intervalAppearanceActive(e)||!/^\b(?:rules|color_scale)(?:\.|$)/.test(path));

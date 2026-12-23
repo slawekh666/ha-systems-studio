@@ -36,12 +36,23 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.136-dev**.
+Installed development build: **0.4.137-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 10758e8ec946bde7905b2e2d22740d457472b015 -->
+<!-- HASS-STUDIO-SOURCE: 2839ab341c36ac5c72820d206c5aa53dbbd45e6b -->
+
+### 0.4.137-dev — od 0.4.136-dev
+
+**Pozostałe zmiany**
+- 19F.5C: retire legacy readout source editing while preserving migration
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+
+---
 
 ### 0.4.136-dev — od 0.4.135-dev
 
