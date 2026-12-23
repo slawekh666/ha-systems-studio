@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.130-dev';
+const VERSION = '0.4.131-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,89 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.130-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.131-dev'});
+
+/* One independent observation-selection policy. Adapters supply already
+ * eligible candidates for the same metric and scope (units, ranges, input
+ * provenance and physical constraints are checked by the adapter).
+ * No HA, configuration, graph, renderer, or mutable runtime policy.
+ */
+const HASSStudioSourceResolution=(()=>{
+  // Missing is always the terminal result, never a selectable tier.
+  const defaultPriority=Object.freeze(['measured','simulated','calculated']);
+  const calculatedSources=new Set(['calculated','calculated_ha','calculated_test','estimated']);
+  const missingTexts=new Set(['','unknown','unavailable','none','null','nan','infinity','+infinity','-infinity']);
+  const kinds=new Set(['number','boolean','text','enum']);
+
+  // Candidates/requests are internal data records, not executable inputs.
+  // Ignore inherited fields and accessors; never coerce objects into scalars.
+  const own=(record,key)=>{
+    if(record===null||typeof record!=='object')return undefined;
+    const field=Object.getOwnPropertyDescriptor(record,key);
+    return field&&Object.hasOwn(field,'value')?field.value:undefined;
+  };
+  const hasValue=value=>typeof value==='number'?Number.isFinite(value):
+    typeof value==='boolean'||typeof value==='string'&&!missingTexts.has(value.trim().toLowerCase());
+
+  const valid=(candidate,tier,metric)=>{
+    const source=own(candidate,'source'),value=own(candidate,'value'),known=own(candidate,'known');
+    if((tier==='calculated'?!calculatedSources.has(source):source!==tier)||
+       known===false||!hasValue(value))return false;
+    // The compatibility API accepts the established minimal {value,source}
+    // shape. New typed adapters must deliver complete canonical observations.
+    if(!metric)return true;
+    if(known!==true||own(candidate,'kind')!==metric.kind||own(candidate,'unit')!==metric.unit)return false;
+    const type=metric.kind==='number'?'number':metric.kind==='boolean'?'boolean':'string';
+    return typeof value===type;
+  };
+  const selectTier=(tier,request,metric)=>{
+    if(tier==='calculated'){
+      const candidates=own(request,'calculations');
+      if(!Array.isArray(candidates))return null;
+      // Preserve the adapter's ordering within the calculation tier. Different
+      // formulas/graph estimates must not be ranked or executed here.
+      for(let i=0;i<candidates.length;i++){
+        const candidate=own(candidates,i);
+        if(valid(candidate,tier,metric))return candidate;
+      }
+    }else{
+      const candidate=own(request,tier==='measured'?'measured':'test');
+      if((tier!=='simulated'||own(request,'testEnabled')===true)&&valid(candidate,tier,metric))return candidate;
+    }
+    return null;
+  };
+  const createPolicy=(priority=defaultPriority)=>{
+    // Complete permutations only: no omissions, repetitions, foreign tiers
+    // or early 'missing'. Copy before freezing so callers cannot change it.
+    if(!Array.isArray(priority)||priority.length!==defaultPriority.length)
+      throw new TypeError('Invalid source priority');
+    const order=defaultPriority.map((_,i)=>own(priority,i));
+    if(new Set(order).size!==defaultPriority.length||order.some(tier=>!defaultPriority.includes(tier)))
+      throw new TypeError('Invalid source priority');
+    Object.freeze(order);
+    const select=(request,metric)=>{
+      for(const tier of order){
+        const selected=selectTier(tier,request,metric);
+        if(selected!==null)return selected; // keep identity and provenance
+      }
+      return null;
+    };
+    const selectObservation=request=>select(request,null)||{value:null,source:'missing'};
+    // Modern contract: {value, known, kind, unit, source, ...provenance}.
+    // Exact canonical units are required; display conversion/range checking,
+    // formula eligibility and dependency-cycle validation belong upstream.
+    const resolveObservation=(metric,request)=>{
+      const kind=own(metric,'kind'),unit=own(metric,'unit');
+      if(!kinds.has(kind)||typeof unit!=='string')throw new TypeError('Invalid observation metric');
+      return select(request,{kind,unit})||{value:null,known:false,kind,unit,source:'missing',reason:'missing_value'};
+    };
+    return Object.freeze({priority:order,selectObservation,resolveObservation});
+  };
+  const policy=createPolicy();
+  return Object.freeze({defaultPriority,createPolicy,selectObservation:policy.selectObservation,
+    resolveObservation:policy.resolveObservation});
+})();
+
 
 /* Shared, read-only Home Assistant state adapters.
  * Unknown/unavailable values are never replaced by demo measurements.
@@ -1097,23 +1179,9 @@ const HASSStudioHA = (() => {
     const value = String(entity(h, id)?.state ?? '').trim().toLowerCase();
     return ['on', 'open', 'active', 'running', 'heating', ...extraStates].includes(value);
   };
-  // Select already validated observations, never infer an activation flag or
-  // a numeric value from a saved default. Each device adapter remains
-  // responsible for its own units, ranges, and (where applicable) topology.
-  // Passing existing observations through preserves their metadata/provenance.
-  const missingTexts=new Set(['','unknown','unavailable','none','null','nan','infinity','+infinity','-infinity']);
-  const hasValue=value=>typeof value==='number'?Number.isFinite(value):
-    typeof value==='boolean'||typeof value==='string'&&!missingTexts.has(value.trim().toLowerCase());
-  const calculatedSources=new Set(['calculated','calculated_ha','calculated_test','estimated']);
-  const validObservation=(candidate,source)=>candidate?.source===source&&
-    candidate.known!==false&&hasValue(candidate.value);
-  const selectObservation=({measured=null,test=null,testEnabled=false,calculations=[]}={})=>{
-    if(validObservation(measured,'measured'))return measured;
-    if(testEnabled===true&&validObservation(test,'simulated'))return test;
-    if(Array.isArray(calculations))for(const candidate of calculations)
-      if(calculatedSources.has(candidate?.source)&&validObservation(candidate,candidate.source))return candidate;
-    return {value:null,source:'missing'};
-  };
+  // Compatibility bridge: the source policy is owned by the independent
+  // resolver. Existing scalar/device adapters keep their exact interface.
+  const selectObservation=HASSStudioSourceResolution.selectObservation;
   // Only reviewed device configurations opt into automatic source selection.
   // Never infer opt-in from legacy modes or populated examples.
   const automaticTest=(node,config=null)=>node?.test_values_version===1||
