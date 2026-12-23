@@ -36,12 +36,27 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.131-dev**.
+Installed development build: **0.4.134-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: 59d64c17b272af7ba6fb876323f4bc1e14b38243 -->
+<!-- HASS-STUDIO-SOURCE: 4e94da640aede43fa1cf52fe4c06c07084051eff -->
+
+### 0.4.134-dev — od 0.4.131-dev
+
+**Pozostałe zmiany**
+- 19F.3C: use shared signed grid observation in energy balance and inspector
+- 19F.3B: shared complete-source calculations, visible provenance and electrical metric forms
+- 19F.3: unify electrical source observations and preserve graph boundaries
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+- Sprawdzić falownik: encje HA, TEST 0/puste, MPPT oraz odczyty SVG.
+- Porównać bilans AC/DC oraz kierunki przepływów z poprzednią wersją.
+
+---
 
 ### 0.4.131-dev — od 0.4.130-dev
 
