@@ -36,12 +36,27 @@ Power balance is an informational visualization, not a control system. Data mark
 
 For development builds, choose the repository's default `main` branch in HACS and use **Redownload / Pobierz ponownie**. Refresh the browser after updating. HACS may cache the JavaScript bundle.
 
-Installed development build: **0.4.143-dev**.
+Installed development build: **0.4.145-dev**.
 
 ## Historia aktualizacji
 
 <!-- HASS-STUDIO-CHANGELOG-BEGIN -->
-<!-- HASS-STUDIO-SOURCE: e8914da4267308670d9837a4a075aa63cc796aab -->
+<!-- HASS-STUDIO-SOURCE: bc5640d2b8b981e5d508a8f665ab558668619434 -->
+
+### 0.4.145-dev — od 0.4.143-dev
+
+**Nowe funkcje**
+- add configured independent readout calculation methods (19F.6D)
+- unify additional source editor and migrate native mirrors (19F.6C)
+
+**Poprawki**
+- preserve exact temperature difference for equivalent units
+
+**Do przetestowania ręcznie w Home Assistant**
+- Po ponownym pobraniu w HACS sprawdzić załadowanie karty i brak błędów konsoli.
+- Sprawdzić edycję właściwości, zapis konfiguracji i ponowne otwarcie projektu.
+
+---
 
 ### 0.4.143-dev — od 0.4.142-dev
 

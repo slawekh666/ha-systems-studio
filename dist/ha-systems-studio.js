@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.143-dev';
+const VERSION = '0.4.145-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.143-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.145-dev'});
 
 /* One independent observation-selection policy. Adapters supply already
  * eligible candidates for the same metric and scope (units, ranges, input
@@ -1216,11 +1216,17 @@ const HASSStudioHA = (() => {
     Object.freeze({ms:.001,s:1,min:60,h:3600,d:86400}),
     Object.freeze({'m/s':1,'km/h':1/3.6,mph:.44704})
   ]);
-  const convertUnit=(value,from,to)=>{
+  const convertUnit=(value,from,to,quantity=null)=>{
     if(typeof value!=='number'||!Number.isFinite(value)||typeof from!=='string'||typeof to!=='string')return null;
-    if(from===to)return value;
     const temp=u=>['C','°C'].includes(u)?'C':['F','°F'].includes(u)?'F':u==='K'?'K':null;
     const a=temp(from),b=temp(to);
+    if(quantity==='temperature_difference'){
+      if(!a||!b)return null;
+      if(a===b||a!=='F'&&b!=='F')return value;
+      const delta=value*(a==='F'?5/9:9/5);
+      return Number.isFinite(delta)?delta:null;
+    }
+    if(from===to)return value;
     let result=null;
     if(a&&b){
       const c=a==='C'?value:a==='F'?(value-32)*5/9:value-273.15;
@@ -1544,6 +1550,9 @@ const HASSStudioSourcePresentation=(()=>{
   });
   const label=(source,language='pl')=>Object.hasOwn(labels,source)?labels[source][language==='en'?1:0]:
     language==='en'?'Unknown source':'Nieznane źródło';
+  const readoutLabel=(o,language='pl')=>o?.known&&o.referenceSource?
+    (language==='en'?'Device reference: ':'Odwołanie do urządzenia: ')+label(o.referenceSource,language):
+    label(o?.source,language);
   const local=o=>o?.known===true&&['calculated_ha','calculated_test'].includes(o.source)&&
     Array.isArray(o.calculationInputs)&&o.calculationInputs.length>0;
   // Actual normalized ingredients, not the independently displayed values.
@@ -1558,11 +1567,12 @@ const HASSStudioSourcePresentation=(()=>{
     (language==='en'?'network contains TEST data':'sieć zawiera dane TEST'):'';
   const hasTestContext=o=>testContribution(o)||testContext(o);
   const detail=(o,language='pl',qualifier='')=>local(o)?
-    label(o.source,language)+qualifier+' — '+(language==='en'?'Inputs: ':'Dane: ')+inputs(o,language):
-    label(o?.source,language)+qualifier+(hasTestContext(o)?' — '+contribution(o,language):'');
+    readoutLabel(o,language)+qualifier+' — '+(language==='en'?'Inputs: ':'Dane: ')+inputs(o,language):
+    readoutLabel(o,language)+qualifier+(o?.referenceSource!=='simulated'&&hasTestContext(o)?' — '+contribution(o,language):'');
   // Visible on free-positioned universal readings. A compact native screen
   // has a separate, width-constrained marker plus the full SVG title.
-  const suffix=(o,language='pl')=>local(o)?
+  const suffix=(o,language='pl')=>o?.referenceSource==='simulated'?
+    (language==='en'?' (device TEST)':' (TEST urządzenia)'):local(o)?
     ' ('+(language==='en'?'calc. ':'obl. ')+(o.source==='calculated_test'?'TEST':'HA')+')':testContribution(o)?(language==='en'?' (incl. TEST)':' (uwzgl. TEST)'):testContext(o)?(language==='en'?' (network TEST)':' (TEST w sieci)'):'';
   const summary=(o,language='pl',displayValue=null,qualifier='')=>o?.known?
     (displayValue??String(o.value)+(o.unit?' '+o.unit:''))+' · '+detail(o,language,qualifier):label('missing',language);
@@ -1587,7 +1597,7 @@ const HASSStudioSourcePresentation=(()=>{
     return {text,title:keys.map(key=>names[key]+': '+summary(values[key],language,
       key==='running'&&values[key]?.known?fmt(values[key],key):null)).join(' · '),primary};
   };
-  return Object.freeze({label,local,inputs,testContribution,hasTestContext,contribution,detail,suffix,summary,compact,sourceMark,tankPart});
+  return Object.freeze({label,readoutLabel,local,inputs,testContribution,hasTestContext,contribution,detail,suffix,summary,compact,sourceMark,tankPart});
 })();
 
 
@@ -7784,7 +7794,7 @@ const HASSStudioReadoutRules=(()=>{
         return {status:'incompatible',unit:null,value:null};
       return {status:'unbound',unit:source,value:null};
     }
-    const value=ha.convertUnit(reading.comparisonValue,source,config.reference_unit);
+    const value=ha.convertUnit(reading.comparisonValue,source,config.reference_unit,reading.quantity);
     return finite(value)?{status:'ready',unit:config.reference_unit,value}:
       {status:'incompatible',unit:config.reference_unit,value:null};
   };
@@ -7846,7 +7856,7 @@ const HASSStudioReadoutRules=(()=>{
     const value=reading.comparisonValue,unit=reading.comparisonUnit;
     if(!finite(value)||typeof unit!=='string')
       return scaleResult('unknown','auto','missing_comparison_value');
-    const v=ha.convertUnit(value,unit,scale.unit);
+    const v=ha.convertUnit(value,unit,scale.unit,reading.quantity);
     if(!finite(v))return scaleResult('unknown','auto','incompatible_comparison_unit',['color_scale.unit']);
     const points=scale.points;
     // At most ten strictly increasing anchors. First/last colors extend
@@ -7895,7 +7905,10 @@ const HASSStudioReadoutRules=(()=>{
   };
   const alarmKind=(source,reading)=>{
     const fromUnit=unitKind(reading?.comparisonUnit);
-    const fromParameter=parameterKind(source);
+    // Only a selected device reference carries native semantics. The
+    // same row's own HA/TEST may describe an unrelated quantity.
+    const fromParameter=parameterKind(reading?.referenceKey?
+      {kind:'parameter',key:reading.referenceKey}:source);
     // A configured entity class is only forwarded for measured direct data.
     const cls=(source?.kind==='entity'||source?.kind==='automatic'&&source.version===1)&&reading?.source==='measured'?reading.alarmDeviceClass:null;
     const fromClass=typeof cls==='string'&&own(alarmLabels,cls)?cls:null;
@@ -8005,7 +8018,7 @@ const HASSStudioReadoutRules=(()=>{
     // a comparison unit from the user's display formatting.
     const value=reading.comparisonValue,unit=reading.comparisonUnit;
     if(!finite(value)||typeof unit!=='string')return neutral('unknown',[],'missing_comparison_value');
-    const v=ha.convertUnit(value,unit,rules.unit);
+    const v=ha.convertUnit(value,unit,rules.unit,reading.quantity);
     if(v===null)return neutral('unknown',['rules.unit'],'incompatible_comparison_unit');
     const active={};
     for(const level of ['warning','alarm']){
@@ -8110,6 +8123,137 @@ const HASSStudioReadoutRules=(()=>{
     return Object.freeze({resolve,resolveVisual,resolveIntervals,retain,remove,clear,size});
   };
   return Object.freeze({defaults,normalize,evaluate,createState,scaleDefaults,normalizeScale,evaluateScale,evaluateScaleAlarm,intervalDefaults,normalizeIntervals,intervalUnit,evaluateIntervals,evaluateIntervalAlarm,intervalAppearanceActive});
+})();
+
+
+/* 19F.6D: independent, allowlisted numeric readout methods.
+ * A formula owns only its explicit inputs, never the device or energy graph.
+ * Unit/range validation here; complete HA/TEST sets and priority in the
+ * shared source policy. No parsing or execution of saved expressions.
+ */
+const HASSStudioReadoutCalculations=(()=>{
+  const ha=HASSStudioHA,policy=HASSStudioSourceResolution;
+  const slot=(id,pl,en,unit=null,min=-Infinity,max=Infinity)=>Object.freeze({id,pl,en,unit,min,max});
+  const pair=Object.freeze([slot('a','Wartość A','Value A'),slot('b','Wartość B','Value B')]);
+  const temperaturePair=Object.freeze([slot('a','Temperatura A','Temperature A','°C',-273.15),
+    slot('b','Temperatura B','Temperature B','°C',-273.15)]);
+  const voltage=(suffix='',phase='')=>slot('u'+suffix,'Napięcie'+phase,'Voltage'+phase,'V',0);
+  const current=(suffix='',phase='',signed=false)=>slot('i'+suffix,'Prąd'+phase,'Current'+phase,'A',signed?-Infinity:0);
+  const pf=(suffix='',phase='')=>slot('pf'+suffix,'Współczynnik mocy'+phase,'Power factor'+phase,'',-1,1);
+  const phases=active=>[1,2,3].flatMap(n=>[voltage(n,' L'+n+'–N (RMS)'),current(n,' L'+n+' (RMS)'),...(active?[pf(n,' L'+n)]:[])]);
+  const def=(pl,en,unit,inputs,calculate,{generic=false,quantity=null}={})=>
+    Object.freeze({pl,en,unit,inputs:Object.freeze(inputs),calculate,generic,quantity});
+  const methods=Object.freeze({
+    sum:def('Suma A + B','Sum A + B',null,pair,(a,b)=>a+b,{generic:true}),
+    difference:def('Różnica A − B','Difference A − B',null,pair,(a,b)=>a-b,{generic:true}),
+    average:def('Średnia (A + B) / 2','Average (A + B) / 2',null,pair,(a,b)=>a/2+b/2,{generic:true}),
+    ratio_percent:def('Stosunek A / B × 100%','Ratio A / B × 100%','%',pair,(a,b)=>b===0?null:a/b*100,{generic:true}),
+    dc_power:def('Moc DC (U × I)','DC power (U × I)','W',[voltage(),current('','',true)],(u,i)=>u*i),
+    ac_apparent_1p:def('Moc pozorna AC 1F (U × I)','AC apparent power 1-phase (U × I)','VA',
+      [voltage('',' (RMS)'),current('',' (RMS)')],(u,i)=>u*i),
+    ac_active_1p:def('Moc czynna AC 1F (U × I × PF)','AC active power 1-phase (U × I × PF)','W',
+      [voltage('',' (RMS)'),current('',' (RMS)'),pf()],(u,i,p)=>u*i*p),
+    ac_apparent_3p:def('Suma mocy pozornej AC 3F (L–N)','Sum of AC apparent power 3-phase (L–N)','VA',
+      phases(false),(u1,i1,u2,i2,u3,i3)=>u1*i1+u2*i2+u3*i3),
+    ac_active_3p:def('Suma mocy czynnej AC 3F (L–N)','Sum of AC active power 3-phase (L–N)','W',
+      phases(true),(u1,i1,p1,u2,i2,p2,u3,i3,p3)=>u1*i1*p1+u2*i2*p2+u3*i3*p3),
+    temperature_difference:def('Różnica temperatur A − B (ΔT)','Temperature difference A − B (ΔT)','K',
+      temperaturePair,(a,b)=>a-b,{quantity:'temperature_difference'})
+  });
+  const definition=id=>typeof id==='string'&&Object.hasOwn(methods,id)?methods[id]:null;
+  const catalog=lang=>Object.entries(methods).map(([id,d])=>[id,lang==='pl'?d.pl:d.en]);
+  const own=(o,k)=>{
+    const d=o&&typeof o==='object'?Object.getOwnPropertyDescriptor(o,k):null;
+    return d?.enumerable&&Object.hasOwn(d,'value')?d.value:undefined;
+  };
+  const record=o=>o!==null&&typeof o==='object'&&!Array.isArray(o);
+  const validUnit=u=>typeof u==='string'&&u.length<=32&&u===u.trim();
+  const finite=Number.isFinite;
+  const fresh=id=>{
+    const d=definition(id);
+    return d?{kind:'formula',version:1,method:id,...(d.generic?{unit:'auto'}:{}),
+      inputs:Object.fromEntries(d.inputs.map(s=>[s.id,{entity_id:'',ha_unit:'auto',test:{value:null,unit:'auto'}}]))}:null;
+  };
+  // Reject malformed settings without repairing or losing the stored record.
+  // Optional unknown metadata remains in the raw model, not the evaluator.
+  const normalize=(raw,issues)=>{
+    const base='source.calculation',method=own(raw,'method'),d=definition(method);
+    if(!d||own(raw,'version')!==1||!record(own(raw,'inputs'))){
+      issues.push(base);return null;
+    }
+    const result=fresh(method),inputs=own(raw,'inputs');
+    if(d.generic){
+      const u=own(raw,'unit');
+      if(!validUnit(u)){issues.push(base+'.unit');return null;}
+      result.unit=u;
+    }
+    for(const s of d.inputs){
+      const path=base+'.inputs.'+s.id,entry=own(inputs,s.id),out=result.inputs[s.id];
+      if(!record(entry)){issues.push(path);out.invalidBinding=true;continue;}
+      const id=own(entry,'entity_id'),u=own(entry,'ha_unit'),test=own(entry,'test');
+      if(typeof id!=='string'||id!==''&&!ha.entityId(id)){
+        issues.push(path+'.entity_id');out.invalidBinding=true;
+      }else out.entity_id=id;
+      if(!validUnit(u)){issues.push(path+'.ha_unit');out.invalidHAUnit=true;}
+      else out.ha_unit=u;
+      if(!record(test)){issues.push(path+'.test');continue;}
+      const value=own(test,'value'),unit=own(test,'unit');
+      if(value!==null&&!finite(value))issues.push(path+'.test.value');
+      if(!validUnit(unit))issues.push(path+'.test.unit');
+      else out.test={value:finite(value)?value:null,unit};
+    }
+    return result;
+  };
+  const outputMetric=(config,common='')=>{
+    const d=definition(config?.method);
+    return d?{kind:'number',unit:d.unit??(config.unit==='auto'?common:config.unit)}:null;
+  };
+  const temperature=u=>ha.convertUnit(0,u,'°C')!==null;
+  const number=raw=>typeof raw==='number'&&finite(raw)?raw:
+    typeof raw==='string'&&raw.trim()&&finite(Number(raw))?Number(raw):null;
+  const evaluate=(config,snapshot,mode,lang)=>{
+    const d=definition(config.method),issues=[],diagnostics=[];
+    const bound=d.inputs.map(s=>({slot:s,config:config.inputs[s.id],binding:snapshot(config.inputs[s.id].entity_id)}));
+    const common=d.generic?(config.unit!=='auto'?config.unit:
+      bound.find(x=>x.config.entity_id&&x.binding.validUnit&&x.binding.unit)?.binding.unit??
+      bound.find(x=>x.config.entity_id&&x.config.ha_unit!=='auto')?.config.ha_unit??
+      (policy.allowsTEST(mode)?bound.find(x=>x.config.test.value!==null&&x.config.test.unit!=='auto')?.config.test.unit:null)??''):'';
+    const metric=outputMetric(config,common);
+    const requests=bound.map(({slot:s,config:c,binding:b})=>{
+      const unit=s.unit??common,path='source.calculation.inputs.'+s.id,isPF=s.id.startsWith('pf');
+      const convert=(v,from)=>v===null?null:isPF&&['%','percent'].includes(from)?v/100:ha.convertUnit(v,from,unit);
+      const valid=v=>finite(v)&&v>=s.min&&v<=s.max;
+      const haUnit=b.unit|| (c.ha_unit==='auto'?'':c.ha_unit);
+      const declared=!!c.entity_id&&b.hasEntity&&b.validUnit&&b.unit!=='';
+      const conflict=c.invalidBinding===true||!!c.entity_id&&(!b.validUnit||
+        declared&&convert(0,b.unit)===null||
+        !declared&&c.ha_unit!=='auto'&&convert(0,haUnit)===null);
+      // A manual HA unit may fill a missing attribute; it cannot re-label
+      // known HA metadata. A bound incompatible sensor also invalidates TEST.
+      const raw=number(b.raw),live=!conflict&&(!c.invalidHAUnit||declared)?convert(raw,haUnit):null;
+      const testUnit=c.test.unit==='auto'?unit:c.test.unit;
+      const test=conflict?null:convert(c.test.value,testUnit);
+      if(conflict||c.entity_id&&raw!==null&&!valid(live))issues.push(path+'.ha_unit');
+      if(c.test.value!==null&&!valid(test))issues.push(path+'.test');
+      diagnostics.push({id:s.id,unit,haUnit:c.entity_id&&b.hasEntity&&b.validUnit?b.unit:null,
+        live:valid(live)?live:null,test:valid(test)?test:null,conflict});
+      return policy.valuesRequest({kind:'number',unit},{live:valid(live)?live:null,test:valid(test)?test:null,
+        testEnabled:c.test.value!==null,entity_id:c.entity_id,mode});
+    });
+    // Absolute temperatures cannot be summed, divided or subtracted using
+    // generic unit conversion. Use the explicit ΔT method for differences.
+    const unsupported=d.generic&&temperature(common)&&config.method!=='average';
+    if(unsupported)issues.push('source.calculation.unit');
+    const candidates=unsupported?[]:policy.homogeneousCalculations(metric,[{
+      inputs:requests,calculate:d.calculate,basis:'formula:'+config.method
+    }]).map(o=>Object.freeze({...o,formulaMethod:config.method,...(d.quantity?{quantity:d.quantity}:{})}));
+    // Explain invalid arithmetic separately from missing/incompatible inputs.
+    const complete=['measured','test'].some(key=>(key==='measured'?policy.allowsHA(mode):policy.allowsTEST(mode))&&
+      requests.every(r=>r[key].known));
+    return {name:lang==='pl'?d.pl:d.en,metric,quantity:d.quantity,inputs:diagnostics,issues,candidates,
+      status:candidates.length?'available':unsupported||complete?'invalid':'incomplete'};
+  };
+  return Object.freeze({definition,catalog,fresh,normalize,outputMetric,evaluate});
 })();
 
 
@@ -8222,8 +8366,8 @@ const HASSStudioReadoutModel=(()=>{
     validate(raw);
     return copy(raw,'readout');
   };
-  // 19F.5A — explicit independent source contract. A native parameter
-  // remains a reference, never a second binding or an independent meter.
+  // Independent source contract. Historical parameter rows remain readable;
+  // an explicit device-result fallback retains their link inside this contract.
   // Nested TEST is new, so inactive historical examples cannot be revived
   // by a new source version or by a device TEST migration.
   const sourceVersion=1;
@@ -8266,10 +8410,19 @@ const HASSStudioReadoutModel=(()=>{
     const calc=get(raw,'calculation',null,v=>v===null||record(v),'source');
     if(calc){
       try{
-        if(!savedField(calc,'kind')||calc.kind!=='calculated')throw new TypeError('Expected calculated reference');
-        validateSource(calc,'source.calculation');
-        source.calculation={kind:'calculated',key:calc.key};
-        for(const k of ['network_id','port_id'])if(own(calc,k))source.calculation[k]=calc[k];
+        if(!savedField(calc,'kind'))throw new TypeError('Expected reference kind');
+        if(calc.kind==='formula'){
+          source.calculation=HASSStudioReadoutCalculations.normalize(calc,issues);
+        }else if(calc.kind==='device_result'){
+          if(!savedField(calc,'key')||!keyValid(calc.key)||own(calc,'network_id')||own(calc,'port_id'))
+            throw new TypeError('Invalid device result reference');
+          source.calculation={kind:'device_result',key:calc.key};
+        }else{
+          if(calc.kind!=='calculated')throw new TypeError('Expected calculated reference');
+          validateSource(calc,'source.calculation');
+          source.calculation={kind:'calculated',key:calc.key};
+          for(const k of ['network_id','port_id'])if(own(calc,k))source.calculation[k]=calc[k];
+        }
       }catch{issues.push('source.calculation');}
     }
     return source;
@@ -8358,9 +8511,9 @@ const HASSStudioReadoutModel=(()=>{
   const upgradeAutomatic=(raw,{retainTest=false}={})=>{
     const next=preserveList([raw])[0],e=effective(raw),s=e.source;
     if(s.kind==='automatic')return next;
-    if(s.kind!=='entity'&&s.kind!=='calculated')fail('source','native parameter is owned by device');
+    if(!['entity','calculated','parameter'].includes(s.kind))fail('source','unsupported legacy source');
     // Do not overwrite opaque fields whose names now have new semantics.
-    if(['version','metric','test','calculation','mode',...(s.kind==='calculated'?['entity_id']:[])].some(k=>own(next.source,k)))
+    if(['version','metric','test','calculation','mode',...(s.kind!=='entity'?['entity_id']:[]),...(s.kind==='parameter'?['port_id','network_id']:[])].some(k=>own(next.source,k)))
       fail('source','legacy source fields need explicit review');
     let test={value:null,unit:'auto'};
     if(retainTest===true){
@@ -8373,8 +8526,8 @@ const HASSStudioReadoutModel=(()=>{
     }
     const source={...next.source,kind:'automatic',version:sourceVersion,
       entity_id:s.kind==='entity'?s.entity_id:'',metric:null,test,
-      calculation:s.kind==='calculated'?{...s}:null};
-    if(s.kind==='calculated')for(const k of ['key','port_id','network_id'])delete source[k];
+      calculation:s.kind==='calculated'?{...s}:s.kind==='parameter'?{kind:'device_result',key:s.key}:null};
+    if(s.kind==='calculated'||s.kind==='parameter')for(const k of ['key','port_id','network_id'])delete source[k];
     next.source=source;
     if(effective(next).issues.some(k=>k.startsWith('source.')))
       fail('source','converted source needs explicit review');
@@ -8449,6 +8602,25 @@ const HASSStudioReadoutResolver=(()=>{
   });
   const supplementalFields=node=>!ha.automaticTest(node)?null:
     node.type==='energy_storage'?HASSStudioEnergyStorage.fields:node.type==='building'?buildingFields:null;
+  // The reference contract reuses the audited native schemas. Its quantity
+  // is defined even when the device or HA measurement is unavailable.
+  const deviceMetric=(node,key)=>{
+    let def=null;
+    if(node.type==='inverter'){
+      const schema=HASSStudioDeviceParameters.inverter,match=/^mppt\.([1-9][0-9]*)\.(voltage|current|power)$/.exec(key);
+      def=Object.hasOwn(schema.core,key)?schema.core[key]:match?schema.pv[match[2]]:null;
+    }else if(node.type==='ev_charger'){
+      const spec=Object.hasOwn(evNames,key)?evNames[key]:null,phase=/^(voltage|current)_l[123]$/.exec(key);
+      def=spec?{kind:spec[3]||'number',unit:spec[2]}:phase?{kind:'number',unit:phase[1]==='voltage'?'V':'A'}:null;
+    }else if(node.type==='power_grid'){
+      const fields=HASSStudioDeviceParameters.powerGrid.fields;
+      if(Object.hasOwn(fields,key))def=fields[key];
+    }else{
+      const fields=supplementalFields(node);
+      if(fields&&Object.hasOwn(fields,key))def=fields[key];
+    }
+    return def?{kind:def.kind==='enum'?'text':def.kind,unit:def.unit}:null;
+  };
   const networkNames=Object.freeze({
     generation_kw:['Produkcja sieci','Network generation'],consumption_kw:['Pobór sieci','Network consumption'],
     grid_import_kw:['Import z sieci','Grid import'],grid_export_kw:['Eksport do sieci','Grid export'],
@@ -8597,6 +8769,28 @@ const HASSStudioReadoutResolver=(()=>{
       }
       return missing(key,'','number','unsupported_parameter');
     };
+    const nativeHistory=(node,key)=>{
+      let historyEntity='';
+      const data=nativeData(node),c=data?.c;
+      if(node.type==='inverter'){
+        if(Object.hasOwn(HASSStudioDeviceParameters.inverter.core,key))
+          historyEntity=ha.entityId(c?.entities?.[key]);
+        else{
+          const m=/^mppt\.([1-9][0-9]*)\.(voltage|current|power)$/.exec(key);
+          if(m)historyEntity=ha.entityId(c?.inputs?.[Number(m[1])-1]?.entities?.[m[2]]);
+        }
+      }else if(node.type==='ev_charger'&&Object.hasOwn(c?.entities||{},key)){
+        const phase=/^(voltage|current)_l([123])$/.exec(key);
+        if(!phase||Number(phase[2])<=c.phases)historyEntity=ha.entityId(c.entities[key]);
+      }else if(node.type==='power_grid'&&Object.hasOwn(HASSStudioDeviceParameters.powerGrid.fields,key)){
+        historyEntity=ha.entityId(data?.config?.entities?.[key]);
+      }else if(node.type==='energy_storage'&&ha.automaticTest(node)&&Object.hasOwn(HASSStudioEnergyStorage.fields,key)){
+        historyEntity=ha.entityId(c?.entities?.[key]);
+      }else if(node.type==='building'&&ha.automaticTest(node)&&Object.hasOwn(buildingFields,key)){
+        historyEntity=ha.entityId(c?.[key+'_entity']);
+      }
+      return historyEntity;
+    };
     let networksByBus=null;
     const networksFor=node=>{
       if(!portNetworks.has(node.id)){
@@ -8675,11 +8869,16 @@ const HASSStudioReadoutResolver=(()=>{
       const binding=entitySnapshot(s.entity_id),live=binding.observed;
       if(!s.valid)return missing(live.name,'','number',s.version!==1?'unsupported_source_version':'invalid_source_metric');
       const ref=s.calculation;
-      const supported=ref&&(ref.key==='node.injection_kw'||
+      const deviceRef=ref?.kind==='device_result';
+      const formulaRef=ref?.kind==='formula';
+      const formula=formulaRef?HASSStudioReadoutCalculations.evaluate(ref,entitySnapshot,s.mode,lang):null;
+      const referenceMetric=deviceRef?deviceMetric(node,ref.key):null;
+      const supported=ref?.kind==='calculated'&&(ref.key==='node.injection_kw'||
         /^network\.([a-z_]+)$/.test(ref.key)&&Object.hasOwn(networkNames,ref.key.slice(8)));
-      const graph=ref?cached(node,{...ref,kind:'automatic_fallback'},calculated):null;
-      const name=live.name||graph?.name||label('Odczyt','Readout',lang);
-      const issues=[];
+      const graph=ref?.kind==='calculated'?cached(node,{...ref,kind:'automatic_fallback'},calculated):null;
+      const referenced=deviceRef?cached(node,{kind:'parameter',key:ref.key},(n,q)=>nativeReading(n,q.key)):null;
+      const name=live.name||referenced?.name||graph?.name||formula?.name||label('Odczyt','Readout',lang);
+      const issues=[...(formula?.issues||[])];
       const t=s.test,parsed=typed(t.value,t.unit==='auto'?'':t.unit,'simulated',name);
       const testOnly=s.mode==='test',haOnly=s.mode==='ha';
       const testMetric=parsed.known?{kind:parsed.kind,unit:parsed.kind==='number'&&t.unit==='auto'&&binding.validUnit&&binding.unit?binding.unit:parsed.unit}:null;
@@ -8692,8 +8891,11 @@ const HASSStudioReadoutResolver=(()=>{
       const inferred=haUnit!==null?{kind:'number',unit:haUnit}:
         testOnly&&testMetric?testMetric:live.known&&binding.validUnit?{kind:live.kind,unit:live.unit}:
         !haOnly&&testMetric?testMetric:{kind:'number',unit:''};
-      const metric=s.metric||(haUnit===null&&supported?{kind:'number',unit:'kW'}:inferred);
-      const compatible=(from,to)=>ha.convertUnit(0,from,to)!==null;
+      const metric=s.metric||(haUnit===null?(referenceMetric||formula?.metric||(supported?{kind:'number',unit:'kW'}:inferred)):inferred);
+      const quantity=formula?.quantity&&metric.kind==='number'&&ha.convertUnit(0,formula.metric.unit,metric.unit,formula.quantity)!==null?formula.quantity:null;
+      const compatible=(from,to)=>ha.convertUnit(0,from,to,quantity)!==null;
+      const formulaInfo=formula?{formulaMetric:formula.metric,formulaMethod:ref.method,
+        formulaInputs:formula.inputs,formulaStatus:formula.status,...(quantity?{quantity}:{})}:{};
       const testUnit=t.unit==='auto'?metric.unit:t.unit;
       const sourceUnits=Object.freeze({ha:s.entity_id&&binding.hasEntity&&binding.validUnit?binding.unit:null,
         data:metric.unit,test:testUnit});
@@ -8717,7 +8919,7 @@ const HASSStudioReadoutResolver=(()=>{
       const candidate=(o,source,path)=>{
         if(!o?.known)return null;
         const value=o.kind!==metric.kind?null:metric.kind==='number'?
-          ha.convertUnit(o.value,o.unit,metric.unit):o.unit===metric.unit?o.value:null;
+          ha.convertUnit(o.value,o.unit,metric.unit,quantity):o.unit===metric.unit?o.value:null;
         if(value===null){issues.push(path+'.metric');return null;}
         return policy.candidate(metric,value,source,{...o,name});
       };
@@ -8735,8 +8937,28 @@ const HASSStudioReadoutResolver=(()=>{
       // A graph lookup is the calculation tier, even when the underlying
       // participant is measured or simulated. Preserve actual graph origin
       // and ingredients; do not mislabel it as this row's direct HA/TEST.
-      let calculation=null;
-      if(supported&&(conflict||metric.kind!=='number'||!compatible('kW',metric.unit))){
+      let calculation=null,formulaCandidates=[];
+      if(formulaRef){
+        if(conflict||metric.kind!=='number'||ha.convertUnit(0,formula.metric.unit,metric.unit,formula.quantity)===null){
+          issues.push('source.calculation.metric');
+          formulaInfo.formulaStatus='invalid';
+        }else formulaCandidates=formula.candidates.map(o=>candidate(o,o.source,'source.calculation')).filter(Boolean);
+      }else if(deviceRef){
+        // A selected device result is a read-only reference, not a local
+        // HA measurement or an independently authored TEST. Admit it only
+        // in the fallback tier and preserve its actual origin/metadata.
+        if(referenceMetric&&(conflict||metric.kind!==referenceMetric.kind||
+          !compatible(referenceMetric.unit,metric.unit))){
+          issues.push('source.calculation.metric');
+        }else if(referenceMetric&&referenced?.known){
+          const source=['measured','simulated'].includes(referenced.source)?'calculated':referenced.source;
+          const origins=Object.freeze([...new Set(policy.origins(referenced))]);
+          calculation=candidate({...referenced,kind:referenceMetric.kind,
+            ...(referenced.kind==='enum'?{referenceEnum:true}:{}),
+            referenceKey:ref.key,referenceSource:referenced.source,inputSources:origins},
+            source,'source.calculation');
+        }
+      }else if(supported&&(conflict||metric.kind!=='number'||!compatible('kW',metric.unit))){
         issues.push('source.calculation.metric');
       }else if(graph?.known){
         const source=['calculated','calculated_ha','calculated_test','estimated'].includes(graph.source)?
@@ -8746,13 +8968,13 @@ const HASSStudioReadoutResolver=(()=>{
           ...(graph.originSources?{originSources:provenance}:{inputSources:provenance})},source,'source.calculation');
       }
       const selected=policy.resolveObservation(metric,{mode:s.mode,measured,test,testEnabled:true,
-        calculations:calculation?[calculation]:[]});
+        calculations:calculation?[calculation]:formulaCandidates});
       if(!selected.known)return {...missing(name,metric.unit,metric.kind,conflict||testConflict?'incompatible_source_unit':
-        graph&&!graph.known?graph.reason||'missing_value':'missing_value'),sourceUnits,sourceIssues:issues};
+        referenced&&!referenced.known?referenced.reason||'missing_value':graph&&!graph.known?graph.reason||'missing_value':'missing_value'),sourceUnits,sourceIssues:issues,...formulaInfo};
       // Class-aware alarms describe the measured entity only. Simulated
       // and graph readings do not claim a measurement's device class.
       return {...selected,...(selected.source==='measured'&&live.alarmDeviceClass?
-        {alarmDeviceClass:live.alarmDeviceClass}:{}),sourceUnits,sourceIssues:issues};
+        {alarmDeviceClass:live.alarmDeviceClass}:{}),sourceUnits,sourceIssues:issues,...formulaInfo};
     };
     // The canvas can pass the effective snapshot it just computed for
     // this same record. Standalone callers still use the validated model.
@@ -8787,7 +9009,7 @@ const HASSStudioReadoutResolver=(()=>{
         if(target!==''){
           const assign=unit===''&&(s.kind==='entity'||s.kind==='automatic'&&!s.metric&&!s.calculation||
             s.kind!=='automatic'&&observed.source==='simulated');
-          const converted=assign?value:ha.convertUnit(value,unit,target);
+          const converted=assign?value:ha.convertUnit(value,unit,target,observed.quantity);
           if(converted===null)issues.push('format.unit');
           else{value=converted;unit=target;}
         }
@@ -8795,33 +9017,18 @@ const HASSStudioReadoutResolver=(()=>{
       // History follows configured HA binding, not active value provenance.
       let historyEntity='';
       if(node&&(s.kind==='entity'||s.kind==='automatic'&&s.valid))historyEntity=ha.entityId(s.entity_id);
-      else if(node&&s.kind==='parameter'){
-        const data=nativeData(node),c=data?.c;
-        if(node.type==='inverter'){
-          if(Object.hasOwn(HASSStudioDeviceParameters.inverter.core,s.key))
-            historyEntity=ha.entityId(c?.entities?.[s.key]);
-          else{
-            const m=/^mppt\.([1-9][0-9]*)\.(voltage|current|power)$/.exec(s.key);
-            if(m)historyEntity=ha.entityId(c?.inputs?.[Number(m[1])-1]?.entities?.[m[2]]);
-          }
-        }else if(node.type==='ev_charger'&&Object.hasOwn(c?.entities||{},s.key)){
-          const phase=/^(voltage|current)_l([123])$/.exec(s.key);
-          if(!phase||Number(phase[2])<=c.phases)historyEntity=ha.entityId(c.entities[s.key]);
-        }else if(node.type==='power_grid'&&Object.hasOwn(HASSStudioDeviceParameters.powerGrid.fields,s.key)){
-          historyEntity=ha.entityId(data?.config?.entities?.[s.key]);
-        }else if(node.type==='energy_storage'&&ha.automaticTest(node)&&Object.hasOwn(HASSStudioEnergyStorage.fields,s.key)){
-          historyEntity=ha.entityId(c?.entities?.[s.key]);
-        }else if(node.type==='building'&&ha.automaticTest(node)&&Object.hasOwn(buildingFields,s.key)){
-          historyEntity=ha.entityId(c?.[s.key+'_entity']);
-        }
-      }
+      else if(node&&s.kind==='parameter')historyEntity=nativeHistory(node,s.key);
+      // A reference does not create a second HA binding. With no own
+      // binding, retain the device's configured history link.
+      if(node&&s.kind==='automatic'&&s.valid&&!s.entity_id&&s.calculation?.kind==='device_result')
+        historyEntity=nativeHistory(node,s.calculation.key);
       return {...observed,...(historyEntity?{historyEntity}:{}),name,value,unit,comparisonValue:observed.kind==='number'?observed.value:null,
         comparisonUnit:observed.kind==='number'?observed.unit:null,displayUnit:target===''&&observed.kind==='number'?'':unit,
         decimals:config.format.decimals,issues};
     };
     return Object.freeze({resolve});
   };
-  return Object.freeze({create,catalog});
+  return Object.freeze({create,catalog,deviceMetric});
 })();
 
 
@@ -9002,7 +9209,7 @@ const HASSStudioReadoutRenderer=(()=>{
       if(reading.booleanMeaning==='grid_availability')return reading.value===true?(pl?'Dostępna':'Available'):(pl?'Niedostępna':'Disconnected');
       return reading.value===true?(pl?'Tak':'Yes'):(pl?'Nie':'No');
     }
-    if(reading.kind==='enum'&&Object.hasOwn(labels,reading.value))return labels[reading.value][pl?0:1];
+    if((reading.kind==='enum'||reading.referenceEnum===true)&&Object.hasOwn(labels,reading.value))return labels[reading.value][pl?0:1];
     return clean(reading.value,256)||'—';
   };
   const createState=()=>{
@@ -9067,7 +9274,7 @@ const HASSStudioReadoutRenderer=(()=>{
         '" height="'+(b.height+10)+'" rx="3" fill="transparent" stroke="'+(active?'#52bfff':'none')+
         '" stroke-width="1.5" stroke-dasharray="4 3" vector-effect="non-scaling-stroke" pointer-events="all"/>';
     }
-    const provenance=(HASSStudioSourcePresentation.local(reading)||HASSStudioSourcePresentation.hasTestContext(reading))?
+    const provenance=(reading.referenceSource||HASSStudioSourcePresentation.local(reading)||HASSStudioSourcePresentation.hasTestContext(reading))?
       '<title>'+esc(HASSStudioSourcePresentation.detail(reading,language))+'</title>':'';
     return '<g class="ss-readout" data-owner="'+esc(node.id)+'" data-readout="'+esc(raw.id)+
       '" data-rule-state="'+rule.status+'" transform="'+geometry.transform(node,p)+'">'+provenance+hit+markup+'</g>';
@@ -9211,9 +9418,10 @@ const HASSStudioReadoutCopy=(()=>{
       if(!e.source.valid||e.issues.some(k=>k.startsWith('source.')))return 'incompatible_calculation';
       if(!e.source.calculation)return null;
       s=e.source.calculation;
+      if(s.kind==='formula')return null;
     }
     const catalog=HASSStudioReadoutResolver.catalog(owner);
-    if(s.kind==='parameter')
+    if(s.kind==='parameter'||s.kind==='device_result')
       return source.ownerType===owner.type&&catalog.parameter.some(([k])=>k===s.key)?null:'incompatible_parameter';
     if(s.kind==='calculated'){
       if(s.port_id||s.network_id)return 'scoped_calculation';
@@ -9609,7 +9817,10 @@ const HASSStudioReadoutMigration=(()=>{
       let id=base,suffix=1;
       while(used.has(id))id=base+'_'+suffix++;
       used.add(id);
-      const raw={...model.copyData(entry.readout,at),id};
+      let raw={...model.copyData(entry.readout,at),id};
+      // Explicit panel migration generates a unified reference instead of
+      // creating a fresh mirror. Existing saved rows are never rewritten.
+      if(raw.source.kind==='parameter')raw=model.upgradeAutomatic(raw);
       assert(record(raw.position)&&['mode','x','y','rotation'].every(k=>own(raw.position,k)),
         at+': explicit migrated position required');
       const effective=model.effective(raw);
@@ -9822,7 +10033,12 @@ const HASSStudioReadoutMigration=(()=>{
       Math.max(panel.y+29*c.panel_scale,geometry.body.height+14+18/node.scale):
       panel.y+29*c.panel_scale;
     const existing=raw.readouts||[];
-    const native=new Set(existing.filter(r=>r.source?.kind==='parameter').map(r=>r.source.key));
+    const native=new Set(existing.flatMap(r=>{
+      const s=model.effective(r).source;
+      return s.kind==='parameter'?[s.key]:
+        s.kind==='automatic'&&s.valid&&s.calculation?.kind==='device_result'&&
+        !s.entity_id&&s.test.value===null&&s.mode==='auto'&&s.metric===null?[s.calculation.key]:[];
+    }));
     const rows=[];
     const position=index=>rowPosition(node,x,start+index*step/node.scale);
     // Migrate old voltage warning bands into the current unified interval
@@ -10739,7 +10955,7 @@ const HASSStudioReadoutInspector=(()=>{
   // thresholds convert with offsets; hysteresis converts as a difference.
   // Never relabel a configured range or convert its displayed text.
   const changeReference=(c,u,reading)=>{
-    const from=c.reference_unit??null,src=sourceUnit(reading),convert=HASSStudioHA.convertUnit;
+    const from=c.reference_unit??null,src=sourceUnit(reading),convert=(v,a,b)=>HASSStudioHA.convertUnit(v,a,b,reading?.quantity);
     if(src!==null&&!Number.isFinite(convert(0,src,u)))return false;
     if(from===u){c.reference_unit=u;return true;}
     if(from!==null&&hasComparisonSettings(c)){
@@ -11017,7 +11233,11 @@ const HASSStudioReadoutInspector=(()=>{
 
   // 19F.5B: the independent source editor adapts the shared metric
   // form. Selection/units/provenance remain owned by the resolver.
-  const testKind=s=>s.metric?.kind||(s.calculation?'number':
+  const formulas=HASSStudioReadoutCalculations;
+  const referenceMetric=(owner,s,reading)=>s.calculation?.kind==='device_result'?
+    resolver.deviceMetric(owner,s.calculation.key):s.calculation?.kind==='formula'?
+      reading?.formulaMetric||formulas.outputMetric(s.calculation):s.calculation?{kind:'number',unit:'kW'}:null;
+  const testKind=(owner,s,reading)=>s.metric?.kind||(reading?.sourceUnits?.ha?'number':null)||referenceMetric(owner,s,reading)?.kind||(
     typeof s.test.value==='boolean'?'boolean':typeof s.test.value==='number'?'number':'text');
   const validSourceUnit=v=>text(v,32)&&v===v.trim();
   const validSourceMetricUnit=v=>validSourceUnit(v)&&v!=='auto';
@@ -11025,7 +11245,7 @@ const HASSStudioReadoutInspector=(()=>{
     // Never edit a future schema as if it were the current one.
     if(s.version!==1)return null;
     const source=next.source;
-    const catalog=resolver.catalog(owner).calculated;
+    const catalog=resolver.catalog(owner);
     const group=(key)=>record(source[key])?source[key]:{};
     if(path==='source.mode'){
       if(!HASSStudioSourceResolution.validMode(value))return null;
@@ -11038,7 +11258,7 @@ const HASSStudioReadoutInspector=(()=>{
       if(value==='auto')source.metric=null;
       else{
         const unit=value!=='number'?'':s.metric?.kind==='number'?s.metric.unit:
-          s.calculation?'kW':validSourceMetricUnit(reading?.comparisonUnit)?reading.comparisonUnit:'';
+          (reading?.sourceUnits?.ha||referenceMetric(owner,s,reading)?.unit)??(validSourceMetricUnit(reading?.comparisonUnit)?reading.comparisonUnit:'');
         source.metric={...group('metric'),kind:value,unit};
         if(value!=='number'&&s.test.unit!=='auto'&&s.test.unit!=='')
           source.test={...group('test'),unit:'auto'};
@@ -11048,7 +11268,7 @@ const HASSStudioReadoutInspector=(()=>{
       source.metric={...group('metric'),unit:value};
     }else if(path==='source.test.value'){
       if(!text(value,256)||!s.valid&&value.trim()!=='')return null;
-      const kind=testKind(s);let parsed=null;
+      const kind=testKind(owner,s,reading);let parsed=null;
       if(value.trim()!==''){
         if(kind==='boolean'){
           if(!choice(value,['true','false']))return null;
@@ -11073,11 +11293,49 @@ const HASSStudioReadoutInspector=(()=>{
     }else if(path==='source.calculation.key'){
       if(value==='')source.calculation=null;
       else{
-        if(!catalog.some(([key])=>key===value))return null;
-        source.calculation={...group('calculation'),kind:'calculated',key:value};
+        if(typeof value!=='string')return null;
+        if(value.startsWith('formula:')){
+          const method=value.slice(8),fresh=formulas.fresh(method);
+          if(!fresh)return null;
+          if(s.calculation?.kind!=='formula'||s.calculation.method!==method)source.calculation=fresh;
+          return next;
+        }
+        const device=value.startsWith('device:'),key=device?value.slice(7):value;
+        const kind=device?'device_result':'calculated';
+        if(!(device?catalog.parameter:catalog.calculated).some(([k])=>k===key))return null;
+        // Switching reference type is an explicit replacement. Network
+        // scopes belong to graph results only; never carry them to a device.
+        source.calculation={...(s.calculation?.kind===kind?group('calculation'):{}),kind,key};
+        if(device){delete source.calculation.port_id;delete source.calculation.network_id;}
+      }
+    }else if(path==='source.calculation.unit'){
+      if(s.calculation?.kind!=='formula'||!formulas.definition(s.calculation.method).generic||!validSourceUnit(value))return null;
+      source.calculation={...group('calculation'),unit:value};
+    }else if(path.startsWith('source.calculation.inputs.')){
+      const match=/^source\.calculation\.inputs\.([a-z0-9_]+)\.(entity_id|ha_unit|test\.value|test\.unit)$/.exec(path);
+      if(!match||s.calculation?.kind!=='formula')return null;
+      const [,id,key]=match;
+      if(!formulas.definition(s.calculation.method).inputs.some(i=>i.id===id))return null;
+      const calculation=group('calculation'),inputs=calculation.inputs;
+      // A malformed saved slot can be repaired explicitly without changing
+      // any other slot (and without activating a stored invalid TEST).
+      if(!record(inputs[id]))inputs[id]=formulas.fresh(s.calculation.method).inputs[id];
+      const entry=inputs[id];
+      if(key.startsWith('test.')&&!record(entry.test))entry.test={value:null,unit:'auto'};
+      if(key==='entity_id'){
+        if(typeof value!=='string'||value!==''&&!HASSStudioHA.entityId(value))return null;
+        entry.entity_id=value;
+      }else if(key==='ha_unit'||key==='test.unit'){
+        if(!validSourceUnit(value))return null;
+        if(key==='ha_unit')entry.ha_unit=value;else entry.test.unit=value;
+      }else{
+        if(!text(value,256))return null;
+        const parsed=value.trim()===''?null:numeric(value);
+        if(parsed!==null&&!Number.isFinite(parsed))return null;
+        entry.test.value=parsed;
       }
     }else if(path==='source.calculation.port_id'||path==='source.calculation.network_id'){
-      if(!s.calculation)return null;
+      if(s.calculation?.kind!=='calculated')return null;
       if(path.endsWith('.port_id')){
         if(value!==''&&!HASSStudioEnergyTopology.ports(owner).some(p=>p.id===value))return null;
       }else if(!text(value,256))return null;
@@ -11090,7 +11348,7 @@ const HASSStudioReadoutInspector=(()=>{
   // Explicit conversion of one row. The UI offers retain only when the
   // model validates it. Never migrate on open, render, or unrelated edits.
   const upgrade=(raw,retainTest=false)=>{
-    if(!['entity','calculated'].includes(raw?.source?.kind))return null;
+    if(!['entity','calculated','parameter'].includes(raw?.source?.kind))return null;
     try{return model.upgradeAutomatic(raw,{retainTest:retainTest===true});}
     catch{return null;}
   };
@@ -11102,18 +11360,16 @@ const HASSStudioReadoutInspector=(()=>{
     const root=path.split('.')[0];
     if(root==='source'){
       if(s.kind==='automatic')return explicitSourceEdit(owner,next,s,path,value,reading);
-      // 19F.5C: legacy independent bindings are read-only until explicit
-      // migration. Native mirrors can still select a device parameter.
-      if(s.kind!=='parameter'||path!=='source.key')return null;
+      // All historic sources keep their runtime behavior until explicit
+      // conversion. Their separate source forms are retired.
+      return null;
     }
     if(root==='color_scale')return editScale(next,e,path,value,checked);
     if(root==='value_colors')return editIntervals(next,e,path,value,checked,reading);
     let v=value,valid=false;
     if(path==='visible'){v=checked;valid=boolean(v);}
     else if(path==='name')valid=text(v,128);
-    else if(path==='source.key'){
-      valid=resolver.catalog(owner).parameter.some(([key])=>key===v);
-    }else if(path==='position.mode'){
+    else if(path==='position.mode'){
       if(v===e.position.mode)return next;
       const position=HASSStudioReadoutGeometry.switchMode(owner,e.position,v);
       if(!position)return null;
@@ -11139,19 +11395,19 @@ const HASSStudioReadoutInspector=(()=>{
     if(!valid)return null;
     set(next,path,v);model.effective(next);return next;
   };
-  const add=(owner,context,hass,lang,nextId,kind='automatic')=>{
+  const add=(owner,context,hass,lang,nextId)=>{
     const list=owner.readouts||[],id=model.allocateId(list,nextId);
-    const key=kind==='parameter'?resolver.catalog(owner).parameter[0]?.[0]:null;
-    if(kind!=='automatic'&&!key)return null;
-    const raw=kind==='parameter'?model.create(id,{kind:'parameter',key}):model.createAutomatic(id);
+    const raw=model.createAutomatic(id);
     const position=HASSStudioReadoutRenderer.suggestPosition(owner.id,raw,context,hass,lang);
     if(!position)return null;
     raw.position=position;return raw;
   };
   const chevron='<ha-icon icon="mdi:chevron-down" aria-hidden="true"></ha-icon>';
-  const displayName=(raw,catalog,reading,effective=model.effective(raw))=>effective.name||reading?.name||
+  const displayName=(raw,catalog,reading,effective=model.effective(raw),lang='pl')=>effective.name||reading?.name||
     catalog[effective.source.kind]?.find(([key])=>key===effective.source.key)?.[1]||
-    effective.source.key||effective.source.entity_id||catalog.calculated.find(([key])=>key===effective.source.calculation?.key)?.[1]||raw.id;
+    effective.source.key||effective.source.entity_id||(effective.source.calculation?.kind==='device_result'?catalog.parameter:catalog.calculated)
+      .find(([key])=>key===effective.source.calculation?.key)?.[1]||effective.source.calculation?.key||
+    formulas.catalog(lang).find(([key])=>key===effective.source.calculation?.method)?.[1]||raw.id;
   const render=({owner,raw,lang,esc,opened,reading,clipboard=null})=>{
     clipboard=clipboard||{};
     const pl=lang==='pl',t=(a,b)=>pl?a:b,e=model.effective(raw),s=e.source,catalog=resolver.catalog(owner,lang);
@@ -11175,7 +11431,7 @@ const HASSStudioReadoutInspector=(()=>{
       field:(name,_key,val,type,_opts,extra='')=>input(key,name,val,type,
         extra+(type==='text'?' data-readout-color="true"':''))
     });
-    const title=displayName(raw,catalog,reading,e);
+    const title=displayName(raw,catalog,reading,e,lang);
     let basic=check('visible',t('Widoczny na schemacie','Visible on diagram'),e.visible)+
       input('name',t('Nazwa (pusta = automatyczna)','Name (empty = automatic)'),e.name,'text','maxlength="128"');
     const sourceButton=(action,label)=>'<button type="button" data-readout-action="'+action+'">'+esc(label)+'</button>';
@@ -11191,7 +11447,7 @@ const HASSStudioReadoutInspector=(()=>{
         basic+=HASSStudioMetricForm.sourceMode({field:(label,key,value,_type,rows)=>select(key,label,value,rows),
           language:lang,key:'source.mode',value:s.mode})+note(HASSStudioMetricForm.modeNote(s.mode,lang));
         if(e.issues.includes('source.mode'))basic+=note(t('Nieobsługiwany tryb źródła — wybierz właściwy tryb.','Unsupported source mode — choose a valid mode.'));
-        const type=s.metric?.kind||'auto',kind=testKind(s);
+        const type=s.metric?.kind||'auto',kind=testKind(owner,s,reading);
         basic+=select('source.metric.kind',t('Typ wartości','Value type'),type,[
           ['auto',t('Automatyczny','Automatic')],['number',t('Liczba','Number')],
           ['boolean',t('Tak / nie','Yes / no')],['text',t('Tekst','Text')]]);
@@ -11231,26 +11487,76 @@ const HASSStudioReadoutInspector=(()=>{
           kind==='boolean'&&typeof s.test.value!=='boolean'||kind==='text'&&type==='text'&&typeof s.test.value!=='string'))
           basic+=note(t('Zapisana wartość TEST jest niezgodna z typem. Wprowadź nową wartość lub wyczyść TEST.','Saved TEST does not match the type. Enter a new value or clear TEST.'))+
             sourceButton('clear-test',t('Wyczyść TEST','Clear TEST'));
-        if(catalog.calculated.length||s.calculation)basic+=section('calculation',t('Wartość obliczona','Calculated value'),
-          select('source.calculation.key',t('Parametr bilansu (opcjonalny)','Balance metric (optional)'),s.calculation?.key||'',
-            options(s.calculation?.key||'',[['',t('Nie ustawiono','Not set')],...catalog.calculated]))+
-          (s.calculation?scope(s.calculation,'source.calculation'):'')+
-          note(t('Korzysta z istniejącego bilansu mocy. Nie zmienia przepływów energii.','Uses the existing power balance. Does not change energy flows.')),
-          !!s.calculation,s.calculation?t('Ustawione','Configured'):t('Nie ustawiono','Not set'));
+        {
+          const ref=s.calculation,device=ref?.kind==='device_result';
+          const formula=ref?.kind==='formula';
+          const value=device?'device:'+ref.key:formula?'formula:'+ref.method:ref?.key||'';
+          const rows=[['',t('Nie ustawiono','Not set')],
+            ...catalog.calculated,
+            ...catalog.parameter.map(([k,n])=>['device:'+k,t('Urządzenie: ','Device: ')+n]),
+            ...formulas.catalog(lang).map(([k,n])=>['formula:'+k,t('Metoda: ','Method: ')+n])];
+          let formulaFields='';
+          if(formula){
+            const d=formulas.definition(ref.method),metric=reading?.formulaMetric||formulas.outputMetric(ref);
+            formulaFields+=note(t('Wynik: ','Result: ')+shownUnit(metric.unit)+'. '+t(
+              'Obliczenia wymagają pełnego zestawu HA albo pełnego zestawu TEST. Nie łączą obu źródeł.',
+              'Calculations require a complete HA set or a complete TEST set. Never mix sources.'));
+            formulaFields+=note(t('Zmiana metody zastępuje jej wejścia. Sprawdź jednostkę i ustawione progi. Można cofnąć zmianę.','Changing method replaces its inputs. Check the unit and configured thresholds. Undo is available.'));
+            if(d.quantity)formulaFields+=note(t('Różnica temperatur (ΔT), nie temperatura bezwzględna. Własne HA i TEST wyniku także muszą być różnicą.',
+              'Temperature difference (ΔT), not absolute temperature. Direct result HA and TEST must also be differences.'));
+            if(d.generic)formulaFields+=input('source.calculation.unit',t('Wspólna jednostka wejść (auto = z HA/TEST, pusta = bez jednostki)',
+              'Common input unit (auto = from HA/TEST, blank = unitless)'),ref.unit,'text','maxlength="32"');
+            for(const slot of d.inputs){
+              const key='source.calculation.inputs.'+slot.id,c=ref.inputs[slot.id],
+                info=reading?.formulaInputs?.find(x=>x.id===slot.id),unit=info?.unit??slot.unit??'',
+                title=(pl?slot.pl:slot.en)+' ('+(slot.id.startsWith('pf')?'−1…1':shownUnit(unit))+')';
+              formulaFields+=HASSStudioMetricForm.render({kind:'number'},{field,esc,language:lang,title,
+                entityKey:key+'.entity_id',entityValue:c.entity_id,testKey:key+'.test.value',testValue:c.test.value,
+                showHA,showTest,step:'any'});
+              if(showHA&&c.entity_id&&(info?.haUnit==null||info.haUnit===''||c.ha_unit!=='auto'))
+                formulaFields+=input(key+'.ha_unit',t('Jednostka wejścia HA (auto = metadane; tylko gdy HA nie podaje jednostki)',
+                  'HA input unit (auto = metadata; only when HA has no unit)'),c.ha_unit,'text','maxlength="32"');
+              if(showTest)formulaFields+=input(key+'.test.unit',t('Jednostka TEST (auto = jednostka wejścia)',
+                'TEST unit (auto = input unit)'),c.test.unit,'text','maxlength="32"');
+              if(slot.id.startsWith('pf'))formulaFields+=note(t('PF od −1 do 1 lub −100% do 100%; znak określa znak mocy czynnej.',
+                'PF −1 to 1 or −100% to 100%; its sign determines active power sign.'));
+              if(info?.haUnit!=null&&c.entity_id)formulaFields+=note(t('Jednostka HA: ','HA unit: ')+shownUnit(info.haUnit));
+              if(reported.includes(key+'.ha_unit'))formulaFields+=error(t('Błędna jednostka lub wartość wejścia HA.','Invalid HA input unit or value.'));
+              if(reported.includes(key+'.test'))formulaFields+=error(t('Błędna jednostka lub wartość wejścia TEST.','Invalid TEST input unit or value.'));
+              if(c.entity_id&&info?.haUnit==null&&c.test.value!==null&&!info?.conflict)
+                formulaFields+=note(t('Brak metadanych HA — zgodność zostanie sprawdzona po powrocie encji.',
+                  'HA metadata missing — compatibility will be checked when the entity returns.'));
+            }
+            if(reading?.formulaStatus==='invalid')formulaFields+=error(t('Nie można wykonać wybranej metody (sprawdź jednostki, dane, dzielenie przez zero).',
+              'Cannot evaluate the selected method (check units, inputs and division by zero).'));
+            else if(reading?.formulaStatus==='incomplete')formulaFields+=note(t('Niepełny zestaw danych do obliczeń.','Incomplete calculation inputs.'));
+            formulaFields+=note(t('Odczyt nie zmienia bilansu.','This readout does not change the balance.'));
+          }
+          basic+=section('calculation',t('Wartość obliczona / odwołanie','Calculated value / reference'),
+            select('source.calculation.key',t('Metoda / parametr (opcjonalny)','Method / metric (optional)'),value,options(value,rows))+
+            (ref?.kind==='calculated'?scope(ref,'source.calculation'):'')+
+            (formula?formulaFields:device?note(t('Odczyt zapasowy z wyniku urządzenia. Własne HA i TEST mają pierwszeństwo.',
+              'Fallback from the device result. This readout’s own HA and TEST take priority.')):
+              rows.length===1?note(t('Brak dostępnych parametrów obliczeniowych.','No calculated metrics available.')):
+              ref?note(t('Korzysta z istniejącego bilansu mocy. Nie zmienia przepływów energii.',
+                'Uses the existing power balance. Does not change energy flows.')):
+              note(t('Opcjonalne źródło zapasowe. Odczyt nie zmienia bilansu.',
+                'Optional fallback. This readout does not change the balance.'))),
+            !!ref,ref?t('Ustawione','Configured'):t('Nie ustawiono','Not set'));
+        }
       }
-    }else if(s.kind==='parameter'){
-      basic+=select('source.key',t('Parametr urządzenia','Device parameter'),s.key,options(s.key,catalog.parameter))+
-        note(t('Ten odczyt wyświetla wynik urządzenia. Encję HA i TEST ustawiasz w urządzeniu, bez powielania danych.','This readout mirrors the device result. Set HA and TEST on the device, without duplicating data.'))+
-        (reading?.historyEntity?note(t('Encja Home Assistant: ','Home Assistant entity: ')+reading.historyEntity):'')+
-        sourceButton('owner',t('Ustawienia urządzenia','Device settings'));
     }else{
       // Preserve the saved legacy binding; only explicit conversion can
       // change its source contract. Do not expose the retired editor.
       const converted=upgrade(raw);
-      const savedTest=record(raw.test)&&own(raw.test,'value')&&raw.test.value!=null&&
+      const savedTest=s.kind==='entity'&&record(raw.test)&&own(raw.test,'value')&&raw.test.value!=null&&
         (typeof raw.test.value!=='string'||raw.test.value.trim()!=='');
       const retained=converted&&savedTest?upgrade(raw,true):null;
-      basic+=note(t('Odczyt zachowuje dotychczasowe działanie do czasu migracji. Po migracji HA ma pierwszeństwo.','The readout keeps its previous behavior until conversion. After conversion HA takes priority.'));
+      basic+=s.kind==='parameter'?
+        note(t('Zapisane odwołanie: ','Saved reference: ')+(catalog.parameter.find(([k])=>k===s.key)?.[1]||s.key))+
+        note(t('Po migracji wynik urządzenia zostanie zachowany jako opcjonalne odwołanie. Własne HA i TEST ustawisz niezależnie.',
+          'Conversion retains the device result as an optional reference. Configure this readout’s HA and TEST independently.')):
+        note(t('Odczyt zachowuje dotychczasowe działanie do czasu migracji. Po migracji HA ma pierwszeństwo.','The readout keeps its previous behavior until conversion. After conversion HA takes priority.'));
       if(converted){
         basic+=sourceButton('upgrade-source',retained?t('Przejdź na nowy tryb bez TEST','Switch to new mode without TEST'):t('Przejdź na HA → TEST → obliczenia','Switch to HA → TEST → calculation'));
         if(retained)basic+=note(t('Poprzedni TEST: ','Previous TEST: ')+String(e.test.value)+(e.test.unit==='auto'||!e.test.unit?'':' '+e.test.unit))+
@@ -11260,7 +11566,7 @@ const HASSStudioReadoutInspector=(()=>{
     }
     let markup='<div class="ss-inspector-heading">'+esc(title)+'</div>'+note(t('Odczyt urządzenia: ','Readout of: ')+(owner.label||owner.id))+
       '<button type="button" data-readout-action="owner">'+esc(t('Wróć do urządzenia','Back to device'))+'</button>';
-    if(reading)markup+=note(t('Podgląd: ','Preview: ')+HASSStudioReadoutRenderer.formatValue(reading,lang)+' · '+HASSStudioSourcePresentation.label(reading.source,lang)+(HASSStudioSourcePresentation.hasTestContext(reading)?' — '+HASSStudioSourcePresentation.contribution(reading,lang):''));
+    if(reading)markup+=note(t('Podgląd: ','Preview: ')+HASSStudioReadoutRenderer.formatValue(reading,lang)+' · '+HASSStudioSourcePresentation.readoutLabel(reading,lang)+(reading.referenceSource!=='simulated'&&HASSStudioSourcePresentation.hasTestContext(reading)?' — '+HASSStudioSourcePresentation.contribution(reading,lang):''));
     if(HASSStudioSourcePresentation.local(reading))markup+=note(t('Dane użyte do obliczenia: ','Calculation inputs: ')+
       HASSStudioSourcePresentation.inputs(reading,lang));
     if(reading?.known&&reading.netExchange===true)markup+=note(t('Wymiana netto — nie jest niezależnym pomiarem kierunku energii.','Net exchange — not an independent directional measurement.'));
@@ -11401,7 +11707,7 @@ const HASSStudioReadoutInspector=(()=>{
           body+=intervalButton('interval-bind',t('Przypisz wykrytą jednostkę: ','Bind detected unit: ')+unitLabel(u));
         body+=note(t('Źródło: ','Source: ')+unitLabel(u)+' · '+t('Odniesienie: ','Reference: ')+unitLabel(ref));
         if(ref===null&&hasSettings)body+=note(t('Ustal jednostkę odniesienia przed aktywacją progów.','Bind the reference unit before activating thresholds.'));
-        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref)))
+        if(ref!==null&&u!==null&&!Number.isFinite(HASSStudioHA.convertUnit(0,u,ref,reading?.quantity)))
           body+=note(t('Niezgodne jednostki — skala i alarm nie porównują wartości.','Incompatible units — scale and alarm do not compare values.'));
         return body;
     };
@@ -11509,11 +11815,10 @@ const HASSStudioReadoutInspector=(()=>{
       (items.length?'<div class="ss-readout-list">'+items.map(r=>{
         const e=model.effective(r);
         return '<button type="button" data-readout-action="select" data-readout-id="'+esc(r.id)+'">'+
-          esc(displayName(r,catalog,null,e))+(!e.visible?' · '+(pl?'ukryty':'hidden'):'')+'</button>';
+          esc(displayName(r,catalog,null,e,lang))+(!e.visible?' · '+(pl?'ukryty':'hidden'):'')+'</button>';
       }).join('')+'</div>':
         '<p class="ss-note">'+(pl?'Brak własnych odczytów. Dodaj tylko potrzebne parametry.':'No custom readouts. Add only the parameters you need.')+'</p>')+
       '<button type="button" data-readout-action="add">'+(pl?'+ Dodaj odczyt':'+ Add readout')+'</button>'+
-      (catalog.parameter.length?'<button type="button" data-readout-action="add-parameter">'+(pl?'+ Dodaj parametr urządzenia':'+ Add device parameter')+'</button>':'')+
       '<button type="button" data-readout-action="paste"'+(blocked?' disabled':'')+'>'+(pl?'Wklej odczyt':'Paste readout')+'</button>'+
       (clipboard.readout&&blocked?'<p class="ss-note">'+(pl?'Skopiowany odczyt jest niezgodny z tym urządzeniem.':'Copied readout is incompatible with this device.')+'</p>':'')+
       '</section></details>';
@@ -13941,9 +14246,10 @@ const HASSStudioDesignerController=(()=>{
         const model=get(),hit=HASSStudioReadoutInteraction.find(model,selection,true);
         if(!hit)return;
         const field=el.dataset.readoutField;
-        const reading=['value_colors.unit_mode','value_colors.reference_unit','value_colors.fixed_alarm.threshold','source.metric.kind'].includes(field)?
+        const reading=['value_colors.unit_mode','value_colors.reference_unit','value_colors.fixed_alarm.threshold','source.metric.kind','source.test.value'].includes(field)?
           createRenderContext(this._config,this._hass).readouts?.resolve(hit.owner.id,hit.raw):null;
-        const updated=field==='source.test.value'&&el.validity?.badInput?null:
+        const numericTest=field==='source.test.value'||/^source\.calculation\.inputs\.[a-z0-9_]+\.test\.value$/.test(field);
+        const updated=numericTest&&el.validity?.badInput?null:
           HASSStudioReadoutInspector.apply(hit.owner,hit.raw,field,el.value,el.checked,reading);
         if(!updated){el.setCustomValidity?.(pickLang(this._config,this._hass)==='pl'?'Nieprawidłowa wartość':'Invalid value');el.reportValidity?.();return;}
         el.setCustomValidity?.('');
@@ -14491,9 +14797,9 @@ const HASSStudioDesignerController=(()=>{
         if(action==='select'&&owner.readouts?.some(r=>r.id===button.dataset.readoutId)){
           selection={type:'readout',ownerId:owner.id,id:button.dataset.readoutId};selectedPartId=null;expandedPartId=null;render();return;
         }
-        if(action==='add'||action==='add-parameter'){
+        if(action==='add'){
           const context=createRenderContext(this._config,this._hass);
-          const raw=HASSStudioReadoutInspector.add(owner,context,this._hass,pickLang(this._config,this._hass),()=>freshId('r'),action==='add-parameter'?'parameter':'automatic');
+          const raw=HASSStudioReadoutInspector.add(owner,context,this._hass,pickLang(this._config,this._hass),()=>freshId('r'));
           if(!raw){button.textContent=pickLang(this._config,this._hass)==='pl'?'Brak miejsca na odczyt':'No space for readout';return;}
           (owner.readouts??=[]).push(raw);
           selection={type:'readout',ownerId:owner.id,id:raw.id};selectedPartId=null;expandedPartId=null;commit(model);render();
