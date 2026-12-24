@@ -14,7 +14,7 @@
  * Install: copy to /config/www/, add resource /local/ha-systems-studio.js (JavaScript module)
  */
 
-const VERSION = '0.4.142-dev';
+const VERSION = '0.4.143-dev';
 
 /* ---------- Texte / Texts ---------- */
 const T = {
@@ -980,7 +980,7 @@ if (!window.customCards.some((x) => x.type === 'ha-systems-studio'))
 console.info(`%c WARMWASSER-SCHEMA-CARD %c ${VERSION} `, 'background:#ff4b3e;color:#fff;font-weight:700', 'background:#333;color:#fff');
 
 
-const HASSStudioBuildInfo=Object.freeze({version:'0.4.142-dev'});
+const HASSStudioBuildInfo=Object.freeze({version:'0.4.143-dev'});
 
 /* One independent observation-selection policy. Adapters supply already
  * eligible candidates for the same metric and scope (units, ranges, input
@@ -1311,11 +1311,17 @@ const HASSStudioNativeSources=(()=>{
     load:Object.freeze({key:'load',kind:'number',unit:'%',entity:'electric_load_entity',min:0,max:100,pl:'Obciążenie elektryczne',en:'Electrical load'}),
     heaterRunning:Object.freeze({key:'running',kind:'boolean',unit:'',entity:'entity',pl:'Stan grzałki',en:'Heater state'}),
     coilRunning:Object.freeze({key:'running',kind:'boolean',unit:'',entity:'entity',pl:'Przepływ wężownicy — stan',en:'Coil flow state'}),
-    heaterPower:Object.freeze({key:'power',kind:'number',unit:'kW',entity:'power_entity',min:0,max:10000,pl:'Moc grzałki',en:'Heater electrical power'})
+    heaterPower:Object.freeze({key:'power',kind:'number',unit:'kW',entity:'power_entity',min:0,max:10000,pl:'Moc grzałki',en:'Heater electrical power'}),
+    collectorTemperature:Object.freeze({key:'collector_temperature',kind:'number',unit:'°C',entity:'solar_collector_entity',min:-50,max:300,pl:'Temperatura kolektora',en:'Collector temperature'}),
+    solarTankTemperature:Object.freeze({key:'tank_temperature',kind:'number',unit:'°C',entity:'tank_entity',min:-40,max:150,pl:'Temperatura zbiornika odniesienia',en:'Reference tank temperature'}),
+    solarDelta:Object.freeze({key:'delta_temperature',kind:'number',unit:'K',entity:'solar_delta_entity',min:-200,max:340,pl:'Różnica temperatur ΔT',en:'Temperature difference ΔT'}),
+    solarPump:Object.freeze({key:'running',kind:'boolean',unit:'',entity:'pump_entity',pl:'Stan pompy solarnej',en:'Solar pump state'}),
+    solarPartTemperature:Object.freeze({key:'temperature',kind:'number',unit:'°C',entity:'entity',min:-50,max:300,pl:'Temperatura',en:'Temperature'})
   });
   const fields=item=>{
     if(item?.type==='pump')return [definitions.running];
     if(item?.type==='valve')return [definitions.position];
+    if(item?.type==='solar')return [definitions.collectorTemperature,definitions.solarTankTemperature,definitions.solarDelta,definitions.solarPump];
     if(item?.type==='sensor')return [item.variant==='pressure'?definitions.pressure:definitions.temperature];
     if(item?.type!=='boiler')return [];
     if(['solid_fuel','fireplace_modern'].includes(item.variant))return [definitions.temperature,definitions.combustion];
@@ -1330,6 +1336,8 @@ const HASSStudioNativeSources=(()=>{
   const tankPartFields=part=>part?.kind==='sensor'?[definitions.temperature]:
     part?.kind==='heater'?[definitions.heaterRunning,definitions.heaterPower]:
     part?.kind==='coil'?[definitions.coilRunning]:[];
+  const partFields=(owner,part)=>owner?.type==='tank'?tankPartFields(part):
+    owner?.type==='solar'&&part?.kind==='sensor'?[definitions.solarPartTemperature]:[];
   const enabled=item=>supported(item)&&item.native_sources_version===1;
   const validTest=(def,value)=>{
     if(!def)return null;
@@ -1345,7 +1353,7 @@ const HASSStudioNativeSources=(()=>{
     ...(item.native_sources_version===1?{native_tests:Object.fromEntries(fields(item).map(def=>[def.key,test(item,def)]))}:
       item.native_tests&&typeof item.native_tests==='object'&&!Array.isArray(item.native_tests)?{native_tests:{...item.native_tests}}:{})
   };
-  const fresh=item=>supported(item)?{native_sources_version:1,native_tests:{},...(item.type==='tank'?{source_mode:'auto'}:{})}:{};
+  const fresh=item=>supported(item)?{native_sources_version:1,native_tests:{},...(['tank','solar'].includes(item.type)?{source_mode:'auto'}:{})}:{};
   const activeState=(h,id,extra=[])=>{
     const unit=ha.entity(h,id)?.attributes?.unit_of_measurement;
     if(unit!=null&&(typeof unit!=='string'||unit.trim()!==''))return null;
@@ -1377,8 +1385,47 @@ const HASSStudioNativeSources=(()=>{
     }
     return null;
   };
+  // Absolute temperatures and temperature differences have different unit
+  // semantics: a Fahrenheit difference has no +32 offset. Normalize through
+  // the existing common unit adapter, then validate the device's fixed range.
+  const solarTemperature=(def,h,id,difference=false)=>{
+    const r=ha.reading(h,id);if(!r)return null;
+    const unit=r.unit||'°C';
+    if(!['°C','C','°F','F','K'].includes(unit))return null;
+    const converted=difference?
+      ha.round6(ha.convertUnit(r.value,unit,'°C')-ha.convertUnit(0,unit,'°C')):
+      ha.round6(ha.convertUnit(r.value,unit,'°C'));
+    return validTest(def,converted);
+  };
+  const solarPart=(item)=>item.solar_collector_part_id?
+    (item.parts||[]).find(p=>p.kind==='sensor'&&p.id===item.solar_collector_part_id)||null:null;
+  // One independently validated pair of raw requests for the selected
+  // collector and the reference tank. The selected display observations
+  // are NOT fed back into a formula: HA and TEST never mix.
+  const solarObserve=(item,h)=>{
+    if(item?.type!=='solar'||!enabled(item))return null;
+    const {collectorTemperature:collector,solarTankTemperature:tank,solarDelta:delta,solarPump:pump,solarPartTemperature:partDef}=definitions;
+    const mode=policy.deviceMode(item),part=solarPart(item),linked=!!item.solar_collector_part_id;
+    const collectorEntity=linked?part?.entity||'':item.solar_collector_entity;
+    const collectorTest=linked?(part?test(part,partDef):null):test(item,collector);
+    const collectorRequest=policy.valuesRequest(collector,{live:solarTemperature(collector,h,collectorEntity),
+      test:collectorTest,testEnabled:true,entity_id:collectorEntity,mode});
+    const tankRequest=policy.valuesRequest(tank,{live:solarTemperature(tank,h,item.tank_entity),
+      test:test(item,tank),testEnabled:true,entity_id:item.tank_entity,mode});
+    const calculations=policy.homogeneousCalculations(delta,[{inputs:[collectorRequest,tankRequest],
+      calculate:(a,b)=>validTest(delta,ha.round6(a-b)),basis:'solar_temperature_difference'}]);
+    return {
+      collector_temperature:policy.resolveObservation(collector,collectorRequest),
+      tank_temperature:policy.resolveObservation(tank,tankRequest),
+      delta_temperature:policy.resolveValues(delta,{live:solarTemperature(delta,h,item.solar_delta_entity,true),
+        test:test(item,delta),testEnabled:true,entity_id:item.solar_delta_entity,mode,calculations}),
+      running:policy.resolveValues(pump,{live:activeState(h,item.pump_entity),test:test(item,pump),
+        testEnabled:true,entity_id:item.pump_entity,mode})
+    };
+  };
   const observe=(item,h,def=fields(item)[0])=>{
     if(!enabled(item)||!def)return null;
+    if(item.type==='solar')return solarObserve(item,h)?.[def.key]??null;
     const mode=policy.deviceMode(item),calculations=[];
     // The existing thresholds describe visual combustion, not a physical
     // burner sensor. Calculate from one complete source at a time.
@@ -1408,7 +1455,7 @@ const HASSStudioNativeSources=(()=>{
   // Explicitly saved old manual state is a review candidate only. Legacy "live"
   // values and normalizer defaults must never become active TEST values.
   const legacyCandidate=(raw,def,accessory=false)=>{
-    if(!raw||!def)return null;
+    if(!raw||!def||raw.type==='solar')return null;
     const ownValue=key=>{
       const descriptor=Object.getOwnPropertyDescriptor(raw,key);
       return descriptor?.enumerable&&Object.hasOwn(descriptor,'value')?descriptor.value:undefined;
@@ -1425,7 +1472,8 @@ const HASSStudioNativeSources=(()=>{
   };
   // The selected source mode belongs to the tank, never the independent
   // additional readout or adjacent part. Each part keeps nullable TEST data.
-  const normalizeTankPart=part=>({native_tests:Object.fromEntries(tankPartFields(part).map(def=>[def.key,test(part,def)]))});
+  const normalizePart=(owner,part)=>({native_tests:Object.fromEntries(partFields(owner,part).map(def=>[def.key,test(part,def)]))});
+  const normalizeTankPart=part=>normalizePart({type:'tank'},part);
   const tankPartLegacyCandidate=(part,def)=>{
     if(def.key!=='running')return null;
     const d=Object.getOwnPropertyDescriptor(part,part.kind==='heater'?'mode':'flow_mode');
@@ -1457,6 +1505,13 @@ const HASSStudioNativeSources=(()=>{
     }
     return out;
   };
+  const partObserve=(owner,part,h)=>{
+    if(owner?.type==='tank')return tankPartObserve(owner,part,h);
+    if(owner?.type!=='solar'||!enabled(owner))return null;
+    const def=partFields(owner,part)[0];
+    return def?{temperature:policy.resolveValues(def,{live:solarTemperature(def,h,part.entity),
+      test:test(part,def),testEnabled:true,entity_id:part.entity,mode:policy.deviceMode(owner)})}:{};
+  };
   const editTest=(item,def,value)=>{
     if(!def)return false;
     const parsed=value===''?null:def.kind==='boolean'?
@@ -1465,11 +1520,14 @@ const HASSStudioNativeSources=(()=>{
     item.native_tests={...item.native_tests,[def.key]:parsed};
     return true;
   };
-  const tankPartEdit=(tank,part,key,value)=>tank?.type==='tank'&&enabled(tank)&&
-    editTest(part,tankPartFields(part).find(def=>def.key===key),value);
-  const edit=(item,key,value)=>enabled(item)&&editTest(item,fields(item).find(x=>x.key===key),value);
+  const partEdit=(owner,part,key,value)=>enabled(owner)&&editTest(part,partFields(owner,part).find(def=>def.key===key),value);
+  const tankPartEdit=(tank,part,key,value)=>tank?.type==='tank'&&partEdit(tank,part,key,value);
+  const edit=(item,key,value)=>enabled(item)&&
+    !(item.type==='solar'&&key==='collector_temperature'&&item.solar_collector_part_id)&&
+    editTest(item,fields(item).find(x=>x.key===key),value);
   return Object.freeze({fields,supported,enabled,normalize,fresh,observe,get,legacyCandidate,edit,
-    tankPartFields,normalizeTankPart,tankPartLegacyCandidate,tankPartObserve,tankPartEdit});
+    tankPartFields,normalizeTankPart,tankPartLegacyCandidate,tankPartObserve,tankPartEdit,
+    partFields,normalizePart,partObserve,partEdit,solarObserve,solarPart});
 })();
 
 
@@ -1511,6 +1569,9 @@ const HASSStudioSourcePresentation=(()=>{
   // Fixed native displays retain their existing line geometry; full title
   // and universal readouts state the origin without abbreviating it.
   const compact=o=>local(o)?(o.source==='calculated_test'?' [TEST]':' [HA]'):'';
+  const sourceMark=(o,language='pl')=>o?.source==='simulated'?' [TEST]':
+    o?.source==='calculated_test'?(language==='en'?' [calc. TEST]':' [obl. TEST]'):
+    o?.source==='calculated_ha'?(language==='en'?' [calc. HA]':' [obl. HA]'):'';
   // A tank's structural part can have several independent native observations.
   // Summarize selected values without re-reading HA or inferring new states.
   const tankPart=(values,language='pl')=>{
@@ -1519,16 +1580,14 @@ const HASSStudioSourcePresentation=(()=>{
       running:en?'State':'Stan',power:en?'Electrical power':'Moc elektryczna'};
     const fmt=(o,key)=>!o?.known?'—':key==='running'?(o.value?'ON':'OFF'):
       key==='temperature'?o.value.toFixed(1)+'°':o.value.toFixed(2)+' kW';
-    const mark=o=>o?.source==='simulated'?' [TEST]':
-      o?.source==='calculated_test'?(en?' [calc. TEST]':' [obl. TEST]'):
-      o?.source==='calculated_ha'?(en?' [calc. HA]':' [obl. HA]'):'';
+    const mark=o=>sourceMark(o,language);
     const keys=Object.keys(values),primary=values.temperature?'temperature':values.power?.known?'power':'running';
     const text=fmt(values[primary],primary)+mark(values[primary])+
       (primary==='power'&&values.running?' · '+fmt(values.running,'running')+mark(values.running):'');
     return {text,title:keys.map(key=>names[key]+': '+summary(values[key],language,
       key==='running'&&values[key]?.known?fmt(values[key],key):null)).join(' · '),primary};
   };
-  return Object.freeze({label,local,inputs,testContribution,hasTestContext,contribution,detail,suffix,summary,compact,tankPart});
+  return Object.freeze({label,local,inputs,testContribution,hasTestContext,contribution,detail,suffix,summary,compact,sourceMark,tankPart});
 })();
 
 
@@ -1820,30 +1879,84 @@ const HASSStudioClassicBoiler=(()=>{
  * Hysteresis is owned by the caller's card/editor state, not this module.
  */
 const HASSStudioClassicSolar=(()=>{
+  // Shared coordinates for both renderers, selection and label clearance.
+  // Bounds describe physical artwork, not independent badges or native text.
+  const finite=(v,min,max,fallback)=>typeof v==='number'&&Number.isFinite(v)?Math.max(min,Math.min(max,v)):fallback;
+  const sensorAnchor=(n,part)=>{
+    const t=finite(part.height,0,100,50)/100,side=['left','inside'].includes(part.side)?part.side:'right';
+    const [left,right,y]=n.visual==='warmwasser'?[17+22*t,63+21*t,93-60*t]:
+      n.variant==='tube'?[23,96,98-68*t]:[10+15*t,85+15*t,100-73*t];
+    return {side,x:side==='left'?left:side==='right'?right:(left+right)/2,y};
+  };
+  const geometry=n=>{
+    const box=n.visual==='warmwasser'?{x:16,y:10,width:102,height:84}:
+      n.variant==='tube'?{x:22,y:2,width:96,height:97}:{x:9,y:2,width:109,height:99};
+    const pad=4,scale=finite(n.scale,.5,2.4,1),bottom=box.y+box.height;
+    // Badges stay screen-scaled when the device shrinks. Keep the name
+    // below their lowest edge without including them in the selection frame.
+    const badgeBottom=Math.max(bottom,...(n.parts||[]).filter(p=>p.kind==='sensor').map(p=>
+      sensorAnchor(n,p).y+16*finite(p.display_scale,.5,2,1)/scale));
+    const labelY=Math.max(bottom+15/scale,badgeBottom+14/scale);
+    return {x:box.x-pad,y:box.y-pad,width:box.width+2*pad,height:box.height+2*pad,
+      centerX:box.x+box.width/2,labelY,readingY:labelY+15/scale};
+  };
   const create=dependencies=>{
-    if(!dependencies||['sensorState','numeric','scopedThreshold','temperatureBadge'].some(
+    if(!dependencies||['sensorState','numeric','scopedThreshold','temperatureBadge','esc'].some(
       key=>typeof dependencies[key]!=='function'))
       throw new TypeError('Classic solar requires explicit renderer functions');
-    const {sensorState,numeric,scopedThreshold,temperatureBadge}=dependencies;
-  const solar=(n,h,state)=>{
-    const collectorPart=(n.parts||[]).find(p=>p.kind==='sensor'&&p.entity&&/kolektor|collector/i.test(p.label||''))||
-      (n.parts||[]).find(p=>p.kind==='sensor'&&p.entity);
-    const collectorTemp=sensorState(h,collectorPart?.entity||n.entity);
-    const tankTemp=sensorState(h,n.tank_entity);
-    const delta=numeric(collectorTemp)&&numeric(tankTemp)?Number(collectorTemp)-Number(tankTemp):null;
-    const lit=scopedThreshold(state,'solar',n.id,delta,Number(n.solar_on_delta??6),
-      Math.min(Number(n.solar_off_delta??3),Number(n.solar_on_delta??6)-0.5));
-    const cx=101,cy=27;
+    const {sensorState,numeric,scopedThreshold,temperatureBadge,esc}=dependencies;
+  // The actual pump is not inferred from temperature. Threshold state is
+  // a visual availability indicator and belongs to the caller's card.
+  const activity=(n,delta,state)=>{
+    const onAt=Number(n.solar_on_delta??6),offAt=Math.min(Number(n.solar_off_delta??3),onAt-.5);
+    const context=JSON.stringify([n.source_mode,delta.source,n.solar_collector_part_id,
+      n.solar_collector_entity,n.parts?.find(p=>p.id===n.solar_collector_part_id)?.entity,
+      n.tank_entity,n.solar_delta_entity,onAt,offAt]);
+    const lit=scopedThreshold(state,'solar',n.id,delta.value,onAt,offAt,context);
+    return {lit,known:delta.known,source:delta.source};
+  };
+  const sun=(lit,cx,cy,observed=null)=>{
     const rays=Array.from({length:8},(_,i)=>{
       const a=i*Math.PI/4,x1=cx+11*Math.cos(a),y1=cy+11*Math.sin(a);
       const x2=cx+16*Math.cos(a),y2=cy+16*Math.sin(a);
       return '<path d="M'+x1.toFixed(1)+' '+y1.toFixed(1)+'L'+x2.toFixed(1)+' '+y2.toFixed(1)+'" stroke="'+(lit?'#ffd23f':'#858e98')+'" stroke-width="1.7" stroke-linecap="round"/>';
     }).join('');
+    return '<g'+(lit?' class="ss-solar-sun"':'')+(observed?' data-solar-activity="'+
+        (observed.known?(lit?'active':'inactive'):'unknown')+'" data-source="'+esc(observed.source)+'"':'')+'>'+rays+
+      '<circle cx="'+cx+'" cy="'+cy+'" r="7" fill="'+(lit?'#ffd23f':'#858e98')+'"/></g>';
+  };
+  // Both artwork styles use the same selected temperature badge and
+  // independently identified sensor; only anchor positions differ.
+  const partBadges=(n,h,language)=> (n.parts||[]).filter(p=>p.kind==='sensor').map(part=>{
+    const at=sensorAnchor(n,part),side=at.side;
+    const values=HASSStudioNativeSources.partObserve(n,part,h);
+    return '<g data-part-id="'+esc(part.id)+'">'+temperatureBadge({...part,label:part.label||(language==='en'?'Collector':'Kolektor')},
+      h,at.x,at.y,side,n.scale,values,language)+'</g>';
+  }).join('');
+  const studioOverlay=(n,h,state,language='pl')=>{
+    const values=HASSStudioNativeSources.solarObserve(n,h),a=activity(n,values.delta_temperature,state);
+    return sun(a.lit,102,19,a)+partBadges(n,h,language);
+  };
+  const solar=(n,h,state,language='pl')=>{
+    const modern=n.native_sources_version===1&&n.type==='solar';
+    let observed=null,lit;
+    if(modern){
+      observed=activity(n,HASSStudioNativeSources.solarObserve(n,h).delta_temperature,state);
+      lit=observed.lit;
+    }else{
+      const collectorPart=(n.parts||[]).find(p=>p.kind==='sensor'&&p.entity&&/kolektor|collector/i.test(p.label||''))||
+        (n.parts||[]).find(p=>p.kind==='sensor'&&p.entity);
+      const collectorTemp=sensorState(h,collectorPart?.entity||n.entity);
+      const tankTemp=sensorState(h,n.tank_entity);
+      const delta=numeric(collectorTemp)&&numeric(tankTemp)?Number(collectorTemp)-Number(tankTemp):null;
+      lit=scopedThreshold(state,'solar',n.id,delta,Number(n.solar_on_delta??6),
+        Math.min(Number(n.solar_off_delta??3),Number(n.solar_on_delta??6)-0.5));
+    }
     let out='<path d="M17 93L39 33H84L63 93Z" fill="#233f70" stroke="#a4b1c4" stroke-width="1.7"/>'+
       [1,2,3].map(i=>'<path d="M'+(17+i*12)+' 93L'+(39+i*12)+' 33" stroke="#93a4c2" stroke-width="1.3"/>').join('')+
       '<path d="M27 59H75" stroke="#93a4c2" stroke-opacity=".6"/>'+
-      '<g'+(lit?' class="ss-solar-sun"':'')+'>'+rays+
-      '<circle cx="'+cx+'" cy="'+cy+'" r="7" fill="'+(lit?'#ffd23f':'#858e98')+'"/></g>';
+      sun(lit,101,27,observed);
+    if(modern)return out+partBadges(n,h,language);
     // Collector sensor positions belong to the solar node, so moving/scaling
     // the collector preserves both label and data source.
     for(const part of (n.parts||[]).filter(p=>p.kind==='sensor')){
@@ -1853,9 +1966,9 @@ const HASSStudioClassicSolar=(()=>{
     }
     return out;
   };
-    return Object.freeze({render:solar});
+    return Object.freeze({render:solar,studioOverlay});
   };
-  return Object.freeze({create});
+  return Object.freeze({create,geometry,sensorAnchor});
 })();
 
 
@@ -1911,31 +2024,35 @@ const HASSStudioGraphics = (() => {
   // Hysteresis belongs to a specific card/editor, never to a module-wide node ID.
   // The graphics/threshold algorithms remain unchanged; only state ownership moves.
   const createState=()=>{
-    const burning=new Map(),collectors=new Map();
+    const burning=new Map(),collectors=new Map(),collectorContexts=new Map();
     let readouts=null;
     return Object.freeze({
-      threshold:(kind,id,value,onAt,offAt)=>{
+      threshold:(kind,id,value,onAt,offAt,context=null)=>{
+        if(kind==='solar'){
+          if(collectorContexts.get(id)!==context){collectors.delete(id);collectorContexts.set(id,context);}
+        }
         if(kind!=='boiler'&&kind!=='solar')throw new Error('Unknown hysteresis kind: '+kind);
         return thresholdActive(kind==='boiler'?burning:collectors,id,value,onAt,offAt);
       },
       retain:nodes=>{
         const boilers=new Set(),solar=new Set();
         for(const node of nodes||[]){
-          if(node.visual!=='warmwasser')continue;
+          if(node.visual!=='warmwasser'&&!(node.type==='solar'&&node.native_sources_version===1))continue;
           if(node.type==='boiler')boilers.add(node.id);
           if(node.type==='solar')solar.add(node.id);
         }
         for(const id of burning.keys())if(!boilers.has(id))burning.delete(id);
         for(const id of collectors.keys())if(!solar.has(id))collectors.delete(id);
+        for(const id of collectorContexts.keys())if(!solar.has(id))collectorContexts.delete(id);
       },
       // Lazy supplementary state owned by the same card/editor lifecycle.
       // A caller supplies the factory to avoid coupling classic graphics to it.
       readoutState:factory=>readouts||(factory?(readouts=factory()):null),
-      clear:()=>{burning.clear();collectors.clear();readouts?.clear();readouts=null;}
+      clear:()=>{burning.clear();collectors.clear();collectorContexts.clear();readouts?.clear();readouts=null;}
     });
   };
-  const scopedThreshold=(state,kind,id,value,onAt,offAt)=>
-    state?state.threshold(kind,id,value,onAt,offAt):
+  const scopedThreshold=(state,kind,id,value,onAt,offAt,context=null)=>
+    state?state.threshold(kind,id,value,onAt,offAt,context):
       numeric(value)&&Number(value)>=onAt;
   const color=value=>{
     if(!numeric(value))return 'rgb(138,144,153)';
@@ -1944,6 +2061,7 @@ const HASSStudioGraphics = (() => {
     const k=(x-.5)*2;return 'rgb('+Math.trunc(166+89*k)+','+Math.trunc(70-11*k)+','+Math.trunc(240-192*k)+')';
   };
   const defs=(n,h)=>{
+    if(n.type==='solar'&&n.native_sources_version===1)return ''; // no gradient in either collector artwork
     const temps=n.type==='tank'&&n.native_sources_version===1?
       (n.parts||[]).filter(p=>p.kind==='sensor'&&p.container!=='inner').map(p=>({y:100-Number(p.height),
         t:HASSStudioNativeSources.tankPartObserve(n,p,h)?.temperature?.value??null})).filter(p=>p.t!==null).sort((a,b)=>a.y-b.y):
@@ -1973,9 +2091,10 @@ const HASSStudioGraphics = (() => {
   }).render;
   // 17C: classic solar artwork uses the same badges and per-instance
   // threshold resolver as before. Legacy card and migration stay intact.
-  const solar=HASSStudioClassicSolar.create({
-    sensorState,numeric,scopedThreshold,temperatureBadge
-  }).render;
+  const solarRenderer=HASSStudioClassicSolar.create({
+    sensorState,numeric,scopedThreshold,temperatureBadge,esc
+  });
+  const solar=solarRenderer.render;
 
   // Stage 17D: all classic SVG functions now live in independent modules.
   // Keep the same dispatch API for existing Warmwasser layouts and cards.
@@ -1988,7 +2107,7 @@ const HASSStudioGraphics = (() => {
   // Legacy renderer API still exposes the same CSS string; do not delete it
   // while older layouts remain supported through and beyond stage 29.
   const styles=HASSStudioSVGAnimations.styles;
-  return Object.freeze({defs,render,styles,on,createState});
+  return Object.freeze({defs,render,styles,on,createState,solarOverlay:solarRenderer.studioOverlay});
 })();
 
 
@@ -5405,6 +5524,7 @@ const HASSStudioDeviceGeometry=(()=>{
       return {x:x-pad,y:y-pad,width:width+pad*2,height:height+pad*2,
         centerX:x+width/2,labelY:y+height+15,readingY:y+height+30};
     }
+    if(node.type==='solar'&&node.native_sources_version===1)return HASSStudioClassicSolar.geometry(node);
     // The solid boiler is stretched about (66,53) in its renderer. Keep
     // selection bounds and external label aligned with that transform.
     return building?HASSStudioBuilding.geometry(node):distributionBoard?HASSStudioDistributionBoard.geometry(node):evCharger?HASSStudioEVCharger.geometry(node,universal):inverter?HASSStudioInverterRenderer.geometry(node,universal):energyStorage?HASSStudioEnergyStorageRenderer.geometry(node):radiator?HASSStudioRadiator.geometry(node):manifold?HASSStudioManifold.geometry(node):powerGrid?HASSStudioPowerGrid.geometry(node,universal):modernFireplace?HASSStudioFireplace.geometry(node):modernElectric?HASSStudioElectricBoiler.geometry(node):modernGas?HASSStudioGasBoiler.geometry(node):modernHP?HASSStudioHeatPump.geometry(node):modernPellet?HASSStudioPellet.geometry(node):
@@ -7004,7 +7124,7 @@ const HASSStudioDeviceRegistry = (() => {
     heat_pump:{category:'heat_sources',pl:'Pompa ciepła',en:'Heat pump',entities:['entity','hp_power_entity','hp_fan_entity'],animations:['fan']},
     fireplace:{category:'heat_sources',pl:'Kominek',en:'Fireplace',entities:['entity','burner_entity'],animations:['combustion']},
     tank:{category:'tanks',pl:'Zbiornik',en:'Tank',entities:['entity'],animations:['coil_flow','heater_glow'],parts:['sensor','heater','coil','baffle_horizontal','baffle_vertical','inner_tank']},
-    solar_collector:{category:'solar',pl:'Kolektor solarny',en:'Solar collector',entities:['entity','pump_entity','tank_entity'],animations:['solar_activity']},
+    solar_collector:{category:'solar',pl:'Kolektor solarny',en:'Solar collector',entities:['entity','pump_entity','tank_entity','solar_collector_entity','solar_delta_entity'],animations:['solar_activity'],parts:['sensor']},
     pump:{category:'hydraulics',pl:'Pompa',en:'Pump',entities:['entity'],animations:['running']},
     valve:{category:'hydraulics',pl:'Zawór',en:'Valve',entities:['entity'],animations:[]},
     sensor:{category:'measurements',pl:'Czujnik',en:'Sensor',entities:['entity'],animations:[]},
@@ -9194,13 +9314,13 @@ const HASSStudioLayout = (() => {
         if(!accepted||acceptedNodes>MAX_NODES||!HASSStudioPortFrame.valid(node.energy_port_frame))
           throw new LayoutDataError(at+'.energy_port_frame','invalid or discarded port reference frame');
       }
-      const partIds=new Set(),modernTank=node.type==='tank'&&node.native_sources_version===1;
-      if(modernTank&&Array.isArray(node.parts)&&node.parts.length>40)
-        throw new LayoutDataError(at+'.parts','discarded tank parts');
+      const partIds=new Set(),modernParts=['tank','solar'].includes(node.type)&&node.native_sources_version===1;
+      if(modernParts&&Array.isArray(node.parts)&&node.parts.length>40)
+        throw new LayoutDataError(at+'.parts','discarded '+node.type+' parts');
       checkRecords(node.parts,at+'.parts',(part,path)=>{
-        if(!modernTank)return;
+        if(!modernParts)return;
         if(typeof part.id!=='string'||!part.id||part.id.length>32)
-          throw new LayoutDataError(path+'.id','invalid tank part ID');
+          throw new LayoutDataError(path+'.id','invalid '+node.type+' part ID');
         uniqueId(partIds,part,path);
       });
       checkRecords(node.entities,at+'.entities');
@@ -9219,7 +9339,7 @@ const HASSStudioLayout = (() => {
     });
     return readouts;
   };
-  const normalizeItem=(item,tankNative=false)=>({
+  const normalizeItem=(item,nativeOwner=null)=>({
     id:String(item.id||freshId('i')).slice(0,32),
     kind:['sensor','heater','coil','baffle_horizontal','baffle_vertical','inner_tank'].includes(item.kind)?item.kind:'sensor',
     variant:['warmwasser','compact','extended'].includes(item.variant)?item.variant:'warmwasser',
@@ -9227,7 +9347,7 @@ const HASSStudioLayout = (() => {
     side:['left','right','inside'].includes(item.side)?item.side:'left',
     height:clamp(item.height,0,100,50),
     display_scale:clamp(item.display_scale,0.5,2,1),
-    ...(tankNative?HASSStudioNativeSources.normalizeTankPart({...item,kind:['sensor','heater','coil','baffle_horizontal','baffle_vertical','inner_tank'].includes(item.kind)?item.kind:'sensor'}):{}),
+    ...(nativeOwner?HASSStudioNativeSources.normalizePart(nativeOwner,{...item,kind:['sensor','heater','coil','baffle_horizontal','baffle_vertical','inner_tank'].includes(item.kind)?item.kind:'sensor'}):{}),
     entity:validEntity(item.entity)?item.entity:'',
     power_entity:validEntity(item.power_entity)?item.power_entity:'',
     x:clamp(item.x,0,100,50),length:clamp(item.length,15,95,58),
@@ -9237,7 +9357,7 @@ const HASSStudioLayout = (() => {
     flow_direction:item.flow_direction==='reverse'?'reverse':'forward',
     flow_speed:clamp(item.flow_speed,.35,5,1),
     container:item.container==='inner'?'inner':'main',
-    ...(tankNative?{inner_tank_id:typeof item.inner_tank_id==='string'?item.inner_tank_id.slice(0,32):''}:{}),
+    ...(nativeOwner?.type==='tank'?{inner_tank_id:typeof item.inner_tank_id==='string'?item.inner_tank_id.slice(0,32):''}:{}),
     permeability:clamp(item.permeability,0,1,.35)
   });
   const normalizeAccessory=(item)=>({
@@ -9361,7 +9481,13 @@ const HASSStudioLayout = (() => {
       pump_entity:validEntity(v.pump_entity)?v.pump_entity:'',
       tank_entity:validEntity(v.tank_entity)?v.tank_entity:'',
       solar_on_delta:clamp(v.solar_on_delta,1,40,6),
-      solar_off_delta:clamp(v.solar_off_delta,0,39,3),
+      solar_off_delta:v.type==='solar'&&v.native_sources_version===1?
+        Math.min(clamp(v.solar_off_delta,0,39,3),clamp(v.solar_on_delta,1,40,6)-.5):clamp(v.solar_off_delta,0,39,3),
+      ...(v.type==='solar'&&v.native_sources_version===1?{
+        solar_collector_entity:validEntity(v.solar_collector_entity)?v.solar_collector_entity:'',
+        solar_delta_entity:validEntity(v.solar_delta_entity)?v.solar_delta_entity:'',
+        solar_collector_part_id:typeof v.solar_collector_part_id==='string'?v.solar_collector_part_id.slice(0,32):''
+      }:{}),
       visual:v.visual==='studio'?'studio':'warmwasser',
       variant:registry.normalizeVariant(v.type,v.variant),
       label:String(v.label||'').slice(0,64),
@@ -9389,7 +9515,7 @@ const HASSStudioLayout = (() => {
       energy_storage:v.type==='energy_storage'?
          HASSStudioEnergyStorage.savedConfig(v,migrationIndex):undefined,
       power_grid:v.type==='power_grid'?HASSStudioPowerGrid.normalize(v):undefined,
-      parts:(Array.isArray(v.parts)?v.parts:[]).slice(0,40).map(item=>normalizeItem(item,v.type==='tank'&&v.native_sources_version===1)),
+      parts:(Array.isArray(v.parts)?v.parts:[]).slice(0,40).map(item=>normalizeItem(item,['tank','solar'].includes(v.type)&&v.native_sources_version===1?v:null)),
       ...(Object.hasOwn(v,'energy_port_frame')?{energy_port_frame:HASSStudioPortFrame.copy(v.energy_port_frame)}:{}),
       ...(Object.hasOwn(v,'legacy_panel_migrated')?{legacy_panel_migrated:v.legacy_panel_migrated}:{}),
       ...(readouts?.has(v)?{readouts:readouts.get(v)}:{})
@@ -9655,14 +9781,16 @@ const HASSStudioReadoutMigration=(()=>{
   // A tank's old generic entity is not a fixed temperature measurement.
   // Keep it independent and retain historical hidden rows without adding
   // a second device binding. New additions use the shared automatic row.
-  const tank=(raw,node)=>{
-    if(node.type!=='tank')return null;
+  const thermal=(raw,node,type)=>{
+    if(node.type!==type)return null;
     const g=HASSStudioDeviceGeometry.outline(node,true),rows=[];
     const position=index=>rowPosition(node,g.x+g.width+12/node.scale,20+index*24/node.scale);
-    appendGeneric(raw,node,rows,{prefix:'tank',readingY:g.readingY,position,size:11,align:'left'});
+    appendGeneric(raw,node,rows,{prefix:type,readingY:g.readingY+(type==='solar'?58/node.scale:0),position,size:11,align:'left'});
     return rows.map(r=>({...r,readout:{...r.readout,source:{kind:'automatic',version:1,
       entity_id:r.readout.source.entity_id,mode:'auto',metric:null,test:{value:null,unit:'auto'},calculation:null}}}));
   };
+  const tank=(raw,node)=>thermal(raw,node,'tank');
+  const solar=(raw,node)=>thermal(raw,node,'solar');
   const boardHasLegacy=raw=>raw?.type==='distribution_board'&&(
     typeof raw.entity==='string'&&raw.entity.trim()!==''||
     raw.entities!=null&&(!Array.isArray(raw.entities)||raw.entities.length>0));
@@ -9756,7 +9884,7 @@ const HASSStudioReadoutMigration=(()=>{
     }
     return rows;
   };
-  return Object.freeze({prepare,rowPosition,inverter,evCharger,powerGrid,distributionBoard,boardHasLegacy,tank});
+  return Object.freeze({prepare,rowPosition,inverter,evCharger,powerGrid,distributionBoard,boardHasLegacy,tank,solar});
 })();
 
 
@@ -9831,7 +9959,7 @@ const HASSStudioTestMigration=(()=>{
     const flatLegacy=!['power_grid','radiator'].includes(type);
     const prefix=nested?[type]:[];
     const entries=[],writes=[],candidates=[];
-    let tankPartIds=null;
+    let tankPartIds=null,solarBinding=null;
     const field=(path,pl,en,unit,validate,review=true,flag=null)=>{
       const original=valueAt(raw,path);
       const value=review?validate(original):null;
@@ -9852,31 +9980,31 @@ const HASSStudioTestMigration=(()=>{
     };
     const addNative=()=>{
       if(!extendsNative)return;
-      if(type==='tank'){
+      if(['tank','solar'].includes(type)){
         const parts=valueAt(raw,['parts']);
         if(parts!=null&&!Array.isArray(parts)||Array.isArray(parts)&&parts.length!==node.parts.length)
-          throw new TypeError('Invalid or discarded tank parts / Nieprawidłowe elementy zbiornika.');
+          throw new TypeError('Invalid or discarded '+type+' parts / Nieprawidłowe elementy urządzenia.');
         const used=new Set();
         const oldPartId=part=>{
           const id=part.id;
           return (typeof id==='string'&&id||typeof id==='number'&&Number.isFinite(id)&&id)?String(id).slice(0,32):null;
         };
         for(const part of parts||[]){
-          if(!record(part))throw new TypeError('Invalid tank part / Nieprawidłowy element zbiornika.');
+          if(!record(part))throw new TypeError('Invalid '+type+' part / Nieprawidłowy element urządzenia.');
           const id=oldPartId(part);
           if(id){
-            if(used.has(id))throw new TypeError('Duplicate tank part ID / Powielony identyfikator elementu zbiornika.');
+            if(used.has(id))throw new TypeError('Duplicate '+type+' part ID / Powielony identyfikator elementu urządzenia.');
             used.add(id);
           }
         }
         tankPartIds=(parts||[]).map((part,i)=>{
           const normalized=node.parts[i];
           let id=oldPartId(part);
-          if(!id){let j=i+1;do{id='tank_part_'+j++;}while(used.has(id));used.add(id);}
-          for(const def of native.tankPartFields(normalized)){
+          if(!id){let j=i+1;do{id=type+'_part_'+j++;}while(used.has(id));used.add(id);}
+          for(const def of native.partFields(node,normalized)){
             // These manual overrides were actually used only by the modular
             // renderer. They remain optional reviewed TEST, never implicit.
-            const value=node.variant==='modular'?native.tankPartLegacyCandidate(part,def):null;
+            const value=type==='tank'&&node.variant==='modular'?native.tankPartLegacyCandidate(part,def):null;
             const path=['parts',i,'native_tests',def.key],name=normalized.label||String(i+1);
             const candidate=value===null?null:{key:path.join('.'),pl:name+' · '+def.pl,en:name+' · '+def.en,unit:def.unit,value};
             if(candidate)candidates.push(candidate);
@@ -9884,6 +10012,15 @@ const HASSStudioTestMigration=(()=>{
           }
           return id;
         });
+        if(type==='solar'){
+          // Freeze the old labelled-sensor precedence into an explicit ID.
+          // An existing generic primary reading remains independent; if it
+          // was the old collector fallback, copy its binding for that metric.
+          const sensors=node.parts.map((p,i)=>({p,i})).filter(({p})=>p.kind==='sensor'&&p.entity);
+          const chosen=sensors.find(({p})=>/kolektor|collector/i.test(p.label||''))||sensors[0];
+          solarBinding={solar_collector_part_id:chosen?tankPartIds[chosen.i]:'',
+            solar_collector_entity:chosen?'':node.entity,solar_delta_entity:''};
+        }
       }
       for(const def of native.fields(node)){
         const value=native.legacyCandidate(raw,def),path=['native_tests',def.key];
@@ -9896,9 +10033,12 @@ const HASSStudioTestMigration=(()=>{
       const token=JSON.stringify(extendsNative?
         [raw.id,type,node.variant,candidates,'native',raw.source_mode??null,raw.equipment_mode??null,
           ...(type==='tank'?[tankPartIds,(raw.parts||[]).map(p=>[p.id,p.kind,p.entity,p.power_entity,p.mode,p.flow_mode]),
-            raw.entity??'',raw.entities??[],raw.legacy_panel_migrated??false]:[]) ]:
+            raw.entity??'',raw.entities??[],raw.legacy_panel_migrated??false]:[]),
+          ...(type==='solar'?[tankPartIds,(raw.parts||[]).map(p=>[p.id,p.kind,p.entity,p.label]),
+            raw.entity??'',raw.entities??[],raw.tank_entity??'',raw.pump_entity??'',
+            raw.solar_on_delta??null,raw.solar_off_delta??null,raw.legacy_panel_migrated??false,solarBinding]:[]) ]:
         [raw.id,type,node.variant,candidates]);
-      return {ok:true,raw,candidates,entries,writes,token,nested,extendsNative,extensionOnly,tankPartIds};
+      return {ok:true,raw,candidates,entries,writes,token,nested,extendsNative,extensionOnly,tankPartIds,solarBinding};
     };
     try{
       addNative();
@@ -10029,6 +10169,7 @@ const HASSStudioTestMigration=(()=>{
       let next={...p.raw,test_values_version:1,source_mode:mode};
       if(p.extendsNative)next={...next,native_sources_version:1,native_tests:{}};
       if(p.nested&&!p.extensionOnly)next=replaced(next,[node.type,'test_values_version'],1);
+      if(p.solarBinding)next={...next,...p.solarBinding};
       if(p.tankPartIds!==null)next={...next,parts:(p.raw.parts||[]).map((part,i)=>
         ({...part,id:p.tankPartIds[i],native_tests:{}}))};
       for(const {path,flag,candidate} of p.entries){
@@ -10041,17 +10182,17 @@ const HASSStudioTestMigration=(()=>{
       // including unknown properties and old compatibility flags. The normalizer
       // is a validator, not a bulk rewrite of the user's config.
       let layout={...config.studio_layout,nodes:config.studio_layout.nodes.map(v=>v===p.raw?next:v)};
-      if(node.type==='tank'&&p.extendsNative&&next.legacy_panel_migrated!==true){
-        // Scope the shared independent-readout conversion to this tank, in
+      if(['tank','solar'].includes(node.type)&&p.extendsNative&&next.legacy_panel_migrated!==true){
+        // Scope the shared independent-readout conversion to this device, in
         // the very same undoable transaction. No arbitrary old generic
         // entity becomes a temperature sensor.
         const converted=HASSStudioReadoutMigration.prepare({...config,studio_layout:layout},{
-          tank:(raw,n)=>n.id===id?HASSStudioReadoutMigration.tank(raw,n):null});
+          [node.type]:(raw,n)=>n.id===id?HASSStudioReadoutMigration[node.type](raw,n):null});
         if(!converted.ok)return fail(converted.reason);
         // The helper validates a detached configuration. Keep every other
         // raw owner and connection exactly as provided.
         const row=converted.config.studio_layout.nodes.find(v=>v.id===p.raw.id);
-        if(!row||row.legacy_panel_migrated!==true)return fail('Tank readout migration failed / Błąd migracji odczytów zbiornika.');
+        if(!row||row.legacy_panel_migrated!==true)return fail('Device readout migration failed / Błąd migracji odczytów urządzenia.');
         layout={...layout,nodes:layout.nodes.map(v=>v===next?row:v)};
       }
       const after=HASSStudioLayout.normalized({...config,studio_layout:layout});
@@ -10146,7 +10287,7 @@ const HASSStudioCanvas = (() => {
     }
     return points[0];
   };
-  const variantShape=(node,hass=null,language='pl',history=false)=>{
+  const variantShape=(node,hass=null,language='pl',history=false,graphicsState=null)=>{
     const v=node.variant;
     if(node.type==='tank'){
       let parts='<rect x="38" y="5" width="44" height="102" rx="17" fill="url(#ssTank)" stroke="#d3dfe6" stroke-width="2"/>';
@@ -10184,10 +10325,12 @@ const HASSStudioCanvas = (() => {
       if(v==='heatpump')extra='<circle cx="60" cy="70" r="22" fill="none" stroke="#92c4e8" stroke-width="4"/><path d="M48 61L75 71L48 82Z" fill="#92c4e8"/>';
       return '<rect x="24" y="19" width="72" height="83" rx="8" fill="#465869" stroke="#b5c3ce" stroke-width="2"/>'+extra;
     }
-    if(node.type==='solar')
-      return v==='tube'
+    if(node.type==='solar'){
+      const shape=v==='tube'
         ?'<g fill="#438eb9" stroke="#c4e4f5" stroke-width="2">'+[23,43,63,83].map(x=>'<rect x="'+x+'" y="30" width="13" height="68" rx="6"/>').join('')+'</g>'
         :'<path d="M25 27H100L85 100H10Z" fill="#337fac" stroke="#c4e4f5" stroke-width="2"/><path d="M44 27L30 100M67 27L54 100M88 27L76 100" stroke="#b7d5eb" stroke-width="2"/>';
+      return shape+(node.native_sources_version===1?HASSStudioGraphics.solarOverlay(node,hass,graphicsState,language):'');
+    }
     if(node.type==='pump')return '<circle cx="60" cy="65" r="30" fill="#425b71" stroke="#c3d1dc" stroke-width="2"/><path d="M48 44L81 65L48 86Z" fill="#e5edf5"/>';
     if(node.type==='valve')return '<path d="M13 42L60 66L13 90ZM107 42L60 66L107 90Z" fill="#527086" stroke="#b4c7d6" stroke-width="2"/>'+
       (v==='three_way'?'<path d="M39 104L60 66L81 104Z" fill="#527086" stroke="#b4c7d6" stroke-width="2"/>':'')+
@@ -10319,8 +10462,10 @@ const HASSStudioCanvas = (() => {
     }).join('')).join(''):'';
     const nodes=data.nodes.map(node=>{
       const active=selected?.type==='node'&&selected.id===node.id;
+      const nativeSolar=node.type==='solar'&&node.native_sources_version===1;
+      const solarValues=nativeSolar?HASSStudioNativeSources.solarObserve(node,hass):null;
       const nativeObservations=node.native_sources_version===1&&HASSStudioNativeSources.enabled(node)?
-        HASSStudioNativeSources.fields(node).map(def=>({def,observation:HASSStudioNativeSources.observe(node,hass,def)})):[];
+        HASSStudioNativeSources.fields(node).map(def=>({def,observation:solarValues?solarValues[def.key]:HASSStudioNativeSources.observe(node,hass,def)})):[];
       const native=nativeObservations[0]?.observation??null;
       const nativeTitle=nativeObservations.map(({def,observation})=>
         (language==='en'?def.en:def.pl)+': '+HASSStudioSourcePresentation.summary(observation,language)).join(' · ');
@@ -10348,8 +10493,8 @@ const HASSStudioCanvas = (() => {
       const universal=config?.editor_version===1&&config?.layout_mode==='custom';
       const history=universal&&!editable;
       // A multi-metric device must not inherit a different sensor from its outer group.
-      const independent=history&&(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernElectric||modernGas||(node.type==='tank'&&(node.variant==='modular'||node.native_sources_version===1)));
-      const migratedPrimary=(powerGrid||distributionBoard||node.type==='tank')&&universal&&node.legacy_panel_migrated===true;
+      const independent=history&&(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernElectric||modernGas||nativeSolar||(node.type==='tank'&&(node.variant==='modular'||node.native_sources_version===1)));
+      const migratedPrimary=(powerGrid||distributionBoard||node.type==='tank'||nativeSolar)&&universal&&node.legacy_panel_migrated===true;
       const primary=migratedPrimary?'':history?HASSStudioHA.entityId(node.entity):node.entity;
       const ent=primary&&!independent?' data-more="'+esc(primary)+'"':'';
       const generic=independent&&primary?' data-more="'+esc(primary)+'"':'';
@@ -10359,15 +10504,28 @@ const HASSStudioCanvas = (() => {
         heatpump_modern:['displayBlock',986,371],gas_modern:['displayFrame',574,1097],
         electric_modern:['controlPanelGroup',560,946],fireplace_modern:['displayGroup',634,332]
       };
-      const visual=(building?HASSStudioBuilding.render(node,hass,history,energyFlow.balance,language):distributionBoard?HASSStudioDistributionBoard.render(node,hass):evCharger?HASSStudioEVCharger.render(node,hass,universal,history):inverter?HASSStudioInverterRenderer.render(node,hass,universal,energyFlow.balance.inverterPower?.get(node.id),language,history):energyStorage?HASSStudioEnergyStorageRenderer.render(node,hass,history):radiator?HASSStudioRadiator.render(node,hass,history):manifold?HASSStudioManifold.render(node,hass,history):powerGrid?HASSStudioPowerGrid.render(node,hass,history,energyFlow.balance,universal,language):node.type==='tank'&&node.variant==='modular'?HASSStudioTank.render(node,hass,history,language):node.type==='boiler'&&node.variant==='solid_fuel'?HASSStudioSolidFuel.render(node,hass):modernPellet?HASSStudioPellet.render(node,hass,history):modernHP?HASSStudioHeatPump.render(node,hass,history):modernGas?HASSStudioGasBoiler.render(node,hass,history):modernElectric?HASSStudioElectricBoiler.render(node,hass,history):modernFireplace?HASSStudioFireplace.render(node,hass):node.visual==='warmwasser'?HASSStudioGraphics.render(node,hass,graphicsState,language):variantShape(node,hass,language,history));
+      const visual=(building?HASSStudioBuilding.render(node,hass,history,energyFlow.balance,language):distributionBoard?HASSStudioDistributionBoard.render(node,hass):evCharger?HASSStudioEVCharger.render(node,hass,universal,history):inverter?HASSStudioInverterRenderer.render(node,hass,universal,energyFlow.balance.inverterPower?.get(node.id),language,history):energyStorage?HASSStudioEnergyStorageRenderer.render(node,hass,history):radiator?HASSStudioRadiator.render(node,hass,history):manifold?HASSStudioManifold.render(node,hass,history):powerGrid?HASSStudioPowerGrid.render(node,hass,history,energyFlow.balance,universal,language):node.type==='tank'&&node.variant==='modular'?HASSStudioTank.render(node,hass,history,language):node.type==='boiler'&&node.variant==='solid_fuel'?HASSStudioSolidFuel.render(node,hass):modernPellet?HASSStudioPellet.render(node,hass,history):modernHP?HASSStudioHeatPump.render(node,hass,history):modernGas?HASSStudioGasBoiler.render(node,hass,history):modernElectric?HASSStudioElectricBoiler.render(node,hass,history):modernFireplace?HASSStudioFireplace.render(node,hass):node.visual==='warmwasser'?HASSStudioGraphics.render(node,hass,graphicsState,language):variantShape(node,hass,language,history,graphicsState));
+      const solarRows=nativeSolar?nativeObservations.filter(({def})=>
+        def.key!=='collector_temperature'||!HASSStudioNativeSources.solarPart(node)).map(({def,observation:o},i)=>{
+        const labels=language==='en'?{collector_temperature:'Collector',tank_temperature:'Tank',delta_temperature:'ΔT',running:'Pump'}:
+          {collector_temperature:'Kolektor',tank_temperature:'Zbiornik',delta_temperature:'ΔT',running:'Pompa'};
+        const value=o?.known?(def.kind==='boolean'?(language==='en'?(o.value?'ON':'OFF'):(o.value?'WŁ.':'WYŁ.')):
+          Number(o.value.toFixed(2))+' '+o.unit):'—';
+        const entity=history&&o?.source==='measured'?HASSStudioHA.entityId(o.entity_id):'';
+        return '<g data-solar-metric="'+def.key+'" data-source="'+esc(o?.source||'missing')+'"'+
+          (entity?' data-more="'+esc(entity)+'"':'')+'><title>'+esc((language==='en'?def.en:def.pl)+': '+
+          HASSStudioSourcePresentation.summary(o,language,value))+'</title><text x="0" y="'+(i*13)+'" text-anchor="middle" font-size="10" fill="#7ed3ef">'+
+          esc(labels[def.key]+': '+value+HASSStudioSourcePresentation.sourceMark(o,language))+'</text></g>';
+      }).join(''):'';
       const panel=panels[node.variant];
       const displayMarkup=(panel?HASSStudioReadoutScale.namedGroup(visual,panel[0],panel[1],panel[2],node.readout_scale):visual)+
         (['pump','valve'].includes(node.type)?equipmentOverlay(node,hass,language):'');
       return '<g class="ss-node" data-id="'+esc(node.id)+'"'+ent+' transform="translate('+node.x+' '+node.y+') scale('+node.scale+')">'+
         (nativeTitle?'<title>'+esc(nativeTitle)+'</title>':'')+displayMarkup+
         (editable&&active?'<rect class="ss-selection" x="'+outline.x+'" y="'+outline.y+'" width="'+outline.width+'" height="'+outline.height+'" rx="8" fill="none" stroke="#52bfff" stroke-dasharray="5 4" stroke-width="1.6" pointer-events="none"/>':'')+
-        '<g transform="translate('+(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernGas||modernElectric||modernFireplace||node.type==='tank'&&node.native_sources_version===1?outline.centerX:60)+' '+outline.labelY+') scale('+(1/node.scale)+')"><text text-anchor="middle" fill="var(--primary-text-color,#e5eef5)" font-size="12">'+name+'</text></g>'+
-        ((reading||history&&primary)&&!tallBoiler&&!migratedPrimary?'<g transform="translate(60 '+outline.readingY+') scale('+(1/node.scale)+')"><text'+generic+' text-anchor="middle" font-size="11" fill="#7ed3ef">'+esc(reading||'—')+'</text></g>':
+        '<g transform="translate('+(building||distributionBoard||evCharger||inverter||energyStorage||powerGrid||radiator||manifold||modernPellet||modernHP||modernGas||modernElectric||modernFireplace||nativeSolar||node.type==='tank'&&node.native_sources_version===1?outline.centerX:60)+' '+outline.labelY+') scale('+(1/node.scale)+')"><text text-anchor="middle" fill="var(--primary-text-color,#e5eef5)" font-size="12">'+name+'</text></g>'+
+        (nativeSolar?'<g class="ss-solar-metrics" transform="translate('+outline.centerX+' '+outline.readingY+') scale('+(1/node.scale)+')">'+solarRows+'</g>':'')+
+        (!nativeSolar&&(reading||history&&primary)&&!tallBoiler&&!migratedPrimary?'<g transform="translate(60 '+outline.readingY+') scale('+(1/node.scale)+')"><text'+generic+' text-anchor="middle" font-size="11" fill="#7ed3ef">'+esc(reading||'—')+'</text></g>':
           tallBoiler&&nativeTestBadge?'<g transform="translate('+outline.centerX+' '+outline.readingY+') scale('+(1/node.scale)+')"><text text-anchor="middle" font-size="10" fill="#e3bc63">'+esc(nativeTestBadge)+'</text></g>':'')+
         '</g>';
     }).join('');
@@ -11532,6 +11690,11 @@ const HASSStudioEditorInspector = (() => {
       if(legacyReview)sourceChoice=reviewSource(HASSStudioTestMigration.preview(editor._config,obj),automatic?sourceMode:'auto');
       const showHA=!automatic||modePolicy.allowsHA(sourceMode),showTest=!automatic||modePolicy.allowsTEST(sourceMode);
       const nativeTank=modernDevice&&obj.type==='tank'&&HASSStudioNativeSources.enabled(obj)&&!legacyReview;
+      const nativeSolar=modernDevice&&obj.type==='solar'&&HASSStudioNativeSources.enabled(obj)&&!legacyReview;
+      const nativeThermal=nativeTank||nativeSolar;
+      if(legacyReview&&obj.type==='solar')sourceChoice+='<p class="ss-note">'+esc(tr(
+        'Zachowamy konfigurację czujników i wybierzemy historyczny czujnik kolektora do ΔT. Dawny odczyt ogólny pozostanie niezależnym odczytem.',
+        'Existing sensors and the historical collector sensor used for ΔT will be retained. The former generic reading stays an independent readout.'))+'</p>';
       // Resolve an electrical device's preview once per inspector render.
       // Reuse the already solved render context; never solve again per field.
       let electricalCache=null;
@@ -11562,12 +11725,12 @@ const HASSStudioEditorInspector = (() => {
       const numeric=(min,max)=>({kind:'number',min,max});
       const metricSummary=(o,unit,display=null)=>HASSStudioSourcePresentation.summary(
         o?{...o,known:o.value!=null,unit}:null,lang,display);
-      const nativeFields=(item,bind=field,entityKey=def=>def.entity,testKey=def=>'native_test_'+def.key,tank=null)=>{
-        const mode=modePolicy.deviceMode(tank||item);
-        const part=tank?HASSStudioNativeSources.tankPartObserve(tank,item,editor._hass):null;
-        const defs=tank?HASSStudioNativeSources.tankPartFields(item):HASSStudioNativeSources.fields(item);
+      const nativeFields=(item,bind=field,entityKey=def=>def.entity,testKey=def=>'native_test_'+def.key,owner=null,settings={})=>{
+        const mode=modePolicy.deviceMode(owner||item);
+        const part=owner?HASSStudioNativeSources.partObserve(owner,item,editor._hass):null;
+        const defs=settings.fields||(owner?HASSStudioNativeSources.partFields(owner,item):HASSStudioNativeSources.fields(item));
         return defs.map(def=>{
-          const observation=tank?part?.[def.key]:HASSStudioNativeSources.observe(item,editor._hass,def);
+          const observation=owner?part?.[def.key]:settings.observations?settings.observations[def.key]:HASSStudioNativeSources.observe(item,editor._hass,def);
           const title=tr(def.pl,def.en)+(def.unit?' ('+def.unit+')':'');
           const boolOptions=[['',tr('Nie ustawiono','Not set')],['false',tr('Wyłączona','Off')],['true',tr('Włączona','On')]];
           const enumOptions=[['',tr('Nie ustawiono','Not set')],['burning',tr('Praca','Burning')],
@@ -11920,11 +12083,11 @@ const HASSStudioEditorInspector = (() => {
       markup+='<div class="ss-inspector-heading">'+sectionIcon(selection.type==='connection'?(obj.type==='electric'?'mdi:power-plug':'mdi:pipe'):(registry.categoryIcons[registry.resolve(obj.type,obj.variant)?.category]||'mdi:cube-outline'))+
         '<span>'+esc(obj.label||deviceName)+'</span></div>'+
         '<details class="ss-section-details" data-section="device"'+sectionAttr('device')+'><summary>'+
-        sectionIcon('mdi:tune-variant')+'<span>'+esc(nativeTank?tr('Podstawowe','Basic settings'):obj.type==='tank'?(L.tankSettings||'Ustawienia zbiornika'):(L.properties||'Właściwości'))+'</span>'+
+        sectionIcon('mdi:tune-variant')+'<span>'+esc(nativeThermal?tr('Podstawowe','Basic settings'):obj.type==='tank'?(L.tankSettings||'Ustawienia zbiornika'):(L.properties||'Właściwości'))+'</span>'+
         sectionIcon('mdi:chevron-down')+'</summary><section>'+field(L.name,'label',obj.label)+sourceChoice;
       if(selection.type==='node'){
-        if(nativeTank)markup+='</section></details><details class="ss-section-details" data-section="tank-appearance"'+
-          (openSections.get('tank-appearance')===true?' open':'')+'><summary>'+sectionIcon('mdi:palette')+
+        if(nativeThermal)markup+='</section></details><details class="ss-section-details" data-section="'+(nativeTank?'tank-appearance':'solar-appearance')+'"'+
+          (openSections.get(nativeTank?'tank-appearance':'solar-appearance')===true?' open':'')+'><summary>'+sectionIcon('mdi:palette')+
           '<span>'+esc(tr('Wygląd i położenie','Appearance and position'))+'</span>'+sectionIcon('mdi:chevron-down')+'</summary><section>';
 
         const electrical=typeof HASSStudioEnergyTopology!=='undefined'&&HASSStudioEnergyTopology.electricalType(obj);
@@ -12032,7 +12195,7 @@ const HASSStudioEditorInspector = (() => {
         const previewWidth=previewFree?Math.max(112*obj.width_scale+30,145*obj.width_scale):120;
         const previewHeight=previewFree?Math.max(113*obj.height_scale+40,155*obj.height_scale):140;
         const evUniversal=isEV&&editor._config?.editor_version===1&&editor._config?.layout_mode==='custom'&&obj.legacy_panel_migrated===true;
-        const previewBox=nativeTank?(()=>{const q=HASSStudioDeviceGeometry.outline(obj,true);
+        const previewBox=nativeThermal?(()=>{const q=HASSStudioDeviceGeometry.outline(obj,true);
           return (q.x-70)+' '+(q.y-18)+' '+(q.width+140)+' '+(q.height+36);})():evUniversal?HASSStudioEVCharger.bodyGeometry(obj,true).x+' 0 150 180':isBuilding?'0 0 150 185':(isDistribution||isEV)?'0 0 150 180':isInverter?'0 0 150 180':isStorage?'0 0 150 180':(isRadiator||isManifold)?(()=>{const q=isRadiator?HASSStudioRadiator.geometry(obj):HASSStudioManifold.geometry(obj);return (q.x-8)+' '+(q.y-8)+' '+(q.width+16)+' '+(q.height+38);})():isGrid?(()=>{const q=HASSStudioPowerGrid.geometry(obj);return (q.x-8)+' '+(q.y-8)+' '+(q.width+16)+' '+(q.height+38);})():previewFireplace?(()=>{const q=HASSStudioFireplace.geometry(obj);return (q.x-8)+' '+(q.y-8)+' '+(q.width+16)+' '+(q.labelY-q.y+24);})():previewElectric?(()=>{const q=HASSStudioElectricBoiler.geometry(obj);return (q.x-8)+' '+(q.y-8)+' '+(q.width+16)+' '+(q.labelY-q.y+24);})():previewGas?(()=>{const q=HASSStudioGasBoiler.geometry(obj);return (q.x-8)+' '+(q.y-8)+' '+(q.width+16)+' '+(q.labelY-q.y+24);})():previewHP?(()=>{const q=HASSStudioHeatPump.geometry(obj);return (q.x-8)+' '+(q.y-8)+' '+(q.width+16)+' '+(q.labelY-q.y+24);})():previewPellet?(()=>{const b=HASSStudioPellet.geometry(obj);
             return (b.x-8)+' '+(b.y-8)+' '+(b.width+16)+' '+(b.labelY-b.y+26);})():
           previewSolid?((66+(12-66)*obj.width_scale-8)+' '+(53+(-105-53)*obj.height_scale-8)+' '+
@@ -12263,7 +12426,7 @@ const HASSStudioEditorInspector = (() => {
           markup+=field(obj.type==='pump'?'Stan pompy — czujnik HA':
             obj.type==='boiler'?'Temperatura kotła — czujnik HA':L.entity,
             'entity',obj.entity,'search',null,'list="ss-entity-list"');
-        if(obj.native_sources_version===1&&HASSStudioNativeSources.enabled(obj)){
+        if(obj.native_sources_version===1&&HASSStudioNativeSources.enabled(obj)&&!nativeSolar){
           markup+=nativeFields(obj);
           if(obj.type==='pump')markup+=field(tr('Czas animacji (s)','Animation duration (s)'),'eq_test_speed',obj.equipment_test_speed??1,
             'number',null,'min="0.35" max="5" step="0.1"');
@@ -12374,7 +12537,7 @@ const HASSStudioEditorInspector = (() => {
             }
           }
         }
-        if(obj.type==='solar'){
+        if(obj.type==='solar'&&!nativeSolar){
           markup+=field(L.solarPump,'pump_entity',obj.pump_entity,'search',null,'list="ss-entity-list"');
           markup+=field(L.solarTank,'tank_entity',obj.tank_entity,'search',null,'list="ss-entity-list"');
           markup+=field(L.solarOnDelta,'solar_on_delta',obj.solar_on_delta,'number',null,'min="1" max="40" step="0.5"');
@@ -12382,7 +12545,29 @@ const HASSStudioEditorInspector = (() => {
         }
         if(electrical)markup+='</section></details>';
         markup+='</section></details>';
-        if(!nativeTank||obj.legacy_panel_migrated!==true)markup+='<details class="ss-section-details" data-section="entities"'+sectionAttr('entities')+'><summary>'+
+        if(nativeSolar){
+          const observed=HASSStudioNativeSources.solarObserve(obj,editor._hass),part=obj.solar_collector_part_id;
+          const selected=HASSStudioNativeSources.solarPart(obj);
+          const sources=[['',tr('Własna encja / TEST kolektora','Dedicated collector entity / TEST')],
+            ...obj.parts.filter(p=>p.kind==='sensor').map((p,i)=>[p.id,p.label||tr('Czujnik ','Sensor ')+(i+1)])];
+          if(part&&!selected)sources.push([part,tr('Brak przypisanego czujnika','Missing assigned sensor')]);
+          const selector=field(tr('Czujnik kolektora do ΔT','Collector sensor for ΔT'),'solar_collector_part_id',part||'','text',sources);
+          const linked=part?'<p class="ss-note">'+esc(selected?
+            tr('Temperatura kolektora: ','Collector temperature: ')+HASSStudioSourcePresentation.summary(observed.collector_temperature,lang)+
+            ' · '+tr('Ustaw HA i TEST w wybranym czujniku.','Set HA and TEST in the selected sensor.'):
+            tr('Przypisany czujnik nie istnieje. Wybierz dostępny czujnik albo własną encję.','The assigned sensor no longer exists. Choose an available sensor or the dedicated entity.'))+'</p>':'';
+          const defs=HASSStudioNativeSources.fields(obj).filter(def=>!part||def.key!=='collector_temperature');
+          markup+=sect('solar-metrics',tr('Temperatura i pompa','Temperatures and pump'),'mdi:thermometer',
+            selector+linked+nativeFields(obj,field,def=>def.entity,def=>'native_test_'+def.key,null,{fields:defs,observations:observed})+
+            '<p class="ss-note">'+esc(tr('ΔT = temperatura kolektora − temperatura zbiornika. Obliczenia używają kompletnej pary HA albo kompletnej pary TEST. Różnica 1 K odpowiada różnicy 1 °C.',
+            'ΔT = collector temperature − tank temperature. Calculations use a complete HA pair or a complete TEST pair. A difference of 1 K equals a difference of 1 °C.'))+'</p>',true);
+          markup+=sect('solar-activity',tr('Animacja dostępności ciepła','Heat availability animation'),'mdi:white-balance-sunny',
+            field(tr('Włączenie przy ΔT (K)','Turn on at ΔT (K)'),'solar_on_delta',obj.solar_on_delta,'number',null,'min="1" max="40" step="0.5"')+
+            field(tr('Wyłączenie przy ΔT (K)','Turn off at ΔT (K)'),'solar_off_delta',obj.solar_off_delta,'number',null,'min="0" max="'+(obj.solar_on_delta-.5)+'" step="0.5"')+
+            '<p class="ss-note">'+esc(tr('Słońce oznacza warunek dostępności ciepła według ΔT, nie rzeczywistą pracę pompy. Stan pompy pochodzi z jej własnego HA lub TEST; brak danych nie włącza animacji.',
+              'The sun is an indication of heat availability based on ΔT, not actual pump operation. Pump state comes from its own HA or TEST; missing data does not activate the animation.'))+'</p>',false);
+        }
+        if(!nativeThermal||obj.legacy_panel_migrated!==true)markup+='<details class="ss-section-details" data-section="entities"'+sectionAttr('entities')+'><summary>'+
            sectionIcon('mdi:chart-timeline-variant')+'<span>'+esc(L.entities)+'</span>'+sectionIcon('mdi:chevron-down')+
            '</summary><section>'+
           obj.entities.map((en,index)=>'<div class="ss-row">'+
@@ -12392,20 +12577,20 @@ const HASSStudioEditorInspector = (() => {
           '<button type="button" data-action="entity">'+esc(L.addEntity)+'</button></section></details>';
         if(obj.type==='tank'||obj.type==='solar'){
           const isModular=obj.type==='tank'&&obj.variant==='modular';
-          const tankMetrics=(item,index)=>{
+          const thermalMetrics=(item,index)=>{
             const indexed=(title,key,value,type,options,extra='')=>field(title,key,value,type,options,
               (extra||'')+' data-index="'+index+'"');
             return nativeFields(item,indexed,def=>def.entity==='power_entity'?'partPowerEntity':'partEntity',
               def=>'partNative_'+def.key,obj)+
-              (item.kind==='heater'?'<p class="ss-note">'+esc(tr('Jeżeli nie ma osobnego czujnika mocy, zgodna jednostka mocy z encji stanu może być użyta. Stan obliczony: moc > 5 W. Poświata to efekt wizualny, nie pomiar ciepła.',
+              (nativeTank&&item.kind==='heater'?'<p class="ss-note">'+esc(tr('Jeżeli nie ma osobnego czujnika mocy, zgodna jednostka mocy z encji stanu może być użyta. Stan obliczony: moc > 5 W. Poświata to efekt wizualny, nie pomiar ciepła.',
                 'If no power sensor is set, a compatible power unit from the state entity can be used. Calculated state: power > 5 W. Glow is visual, not a heat measurement.'))+'</p>':
-              item.kind==='coil'?'<p class="ss-note">'+esc(tr('Kolor wężownicy jest poglądowy. Stan przepływu nie jest pomiarem ilości przepływającej wody ani mocy cieplnej.',
+              nativeTank&&item.kind==='coil'?'<p class="ss-note">'+esc(tr('Kolor wężownicy jest poglądowy. Stan przepływu nie jest pomiarem ilości przepływającej wody ani mocy cieplnej.',
                 'The coil colour is illustrative. Flow state is not measured water flow or thermal power.'))+'</p>':'');
           };
-          const tankPartCaption=item=>{
-            const defs=HASSStudioNativeSources.tankPartFields(item);
+          const thermalPartCaption=item=>{
+            const defs=HASSStudioNativeSources.partFields(obj,item);
             if(!defs.length)return tr('Element konstrukcyjny','Structural part');
-            const readings=HASSStudioNativeSources.tankPartObserve(obj,item,editor._hass);
+            const readings=HASSStudioNativeSources.partObserve(obj,item,editor._hass);
             const o=readings?.[defs[0].key];
             return HASSStudioSourcePresentation.summary(o,lang,o?.kind==='boolean'&&o.known?tr(o.value?'Włączona':'Wyłączona',o.value?'On':'Off'):null);
           };
@@ -12418,7 +12603,7 @@ const HASSStudioEditorInspector = (() => {
                 (item.id===getSelectedPartId()?'true':'false')+'" aria-expanded="'+(item.id===getExpandedPartId()?'true':'false')+'">'+
                 sectionIcon(partIcons[item.kind]||'mdi:cube-outline')+
                 '<span class="ss-part-caption"><strong>'+esc(item.label||((L[item.kind]||item.kind)+' '+(index+1)))+
-                '</strong><small>'+esc(nativeTank?tankPartCaption(item):item.entity||((L[item.kind]||item.kind)+' · '+(index+1)))+'</small></span>'+
+                '</strong><small>'+esc(nativeThermal?thermalPartCaption(item):item.entity||((L[item.kind]||item.kind)+' · '+(index+1)))+'</small></span>'+
                 sectionIcon(item.id===getExpandedPartId()?'mdi:chevron-up':'mdi:chevron-down')+
               '</button>'+
               (item.id!==getExpandedPartId()?'':'<div class="ss-part-fields">'+
@@ -12429,10 +12614,10 @@ const HASSStudioEditorInspector = (() => {
                 '<button type="button" aria-label="'+esc(L.remove)+'" data-delete-part="'+index+'">×</button></div>'+
                 (obj.type==='solar'?'':field(L.graphic,'partKind',item.kind,'text',
                   (isModular?[['sensor',L.sensor],['heater',L.heater],['coil',L.coil],['baffle_horizontal',L.baffle_horizontal],['baffle_vertical',L.baffle_vertical],['inner_tank',L.inner_tank]]:[['sensor',L.sensor],['heater',L.heater],['coil',L.coil]]),'data-index="'+index+'"'))+
-            ((!nativeTank||!isModular&&['heater','coil'].includes(item.kind))?field(L.visual,'partVariant',item.variant,'text',
+            ((!nativeThermal||nativeTank&&!isModular&&['heater','coil'].includes(item.kind))?field(L.visual,'partVariant',item.variant,'text',
               [['warmwasser','Warmwasser'],['compact',L.compact||'Compact'],['extended',L.extended||'Extended']],
               'data-index="'+index+'"'):'')+
-            ((!nativeTank||['sensor','heater','coil'].includes(item.kind))?field(L.side,'partSide',item.side,'text',sides,'data-index="'+index+'"'):'')+
+            ((!nativeThermal||['sensor','heater','coil'].includes(item.kind))?field(L.side,'partSide',item.side,'text',sides,'data-index="'+index+'"'):'')+
             (isModular&&(!nativeTank||item.kind!=='baffle_horizontal')?field(L.partX,'partX',item.x,'range',null,'min="0" max="100" data-index="'+index+'"'):'')+
             ((!nativeTank||item.kind!=='baffle_vertical')?field(L.height,'partHeight',item.height,'number',null,
               'min="0" max="100" data-index="'+index+'"'):'')+
@@ -12450,7 +12635,7 @@ const HASSStudioEditorInspector = (() => {
             (isModular && item.kind.startsWith('baffle_')?field(L.permeability,'partPermeability',item.permeability,'range',null,'min="0" max="1" step="0.05" data-index="'+index+'"'):'')+
             (item.kind==='sensor'?field(L.sensorScale,'partDisplayScale',item.display_scale,'range',null,
               'min="0.5" max="2" step="0.1" data-index="'+index+'"'):'')+
-            (nativeTank?tankMetrics(item,index):'<label>'+esc(L.entity)+entityField(item.entity,'partEntity',index)+'</label>')+
+            (nativeThermal?thermalMetrics(item,index):'<label>'+esc(L.entity)+entityField(item.entity,'partEntity',index)+'</label>')+
               '</div>')+'</div>'
             ).join('')+'</div>'+
           '<div class="ss-add-parts">'+(obj.type==='solar'?[['sensor',L.sensor]]:(isModular?[['sensor',L.sensor],['heater',L.heater],['coil',L.coil],['baffle_horizontal',L.baffle_horizontal],['baffle_vertical',L.baffle_vertical],['inner_tank',L.inner_tank]]:[['sensor',L.sensor],['heater',L.heater],['coil',L.coil]])).map(v=>
@@ -13530,7 +13715,7 @@ const HASSStudioDesignerController=(()=>{
            scale:1,readout_scale:1,visual:'warmwasser',variant:registry.isVariant(kind,preset)?preset:registry.defaultVariant(kind),label:'',entity:'',burner_entity:'',burner_mode:'auto',solid_fuel:'wood',pellet_level_entity:'',pellet_level_manual:false,pellet_level_test:emptyTest?null:80,pellet_alarm_pct:20,pellet_test_mode:false,pellet_manual_state:emptyTest?null:'burning',pellet_manual_temperature:emptyTest?null:65,pellet_manual_power_unit:'%',pellet_manual_power:emptyTest?null:65,pellet_manual_feeder:emptyTest?null:false,pellet_manual_alarm:emptyTest?null:false,pellet_burner_power_entity:'',pellet_feeder_entity:'',pellet_alarm_entity:'',solid_state:'auto',solid_glow:78,hp_power_entity:'',hp_fan_entity:'',hp_max_rpm:1800,hp_glow:65,hp_test_mode:false,hp_manual_kw:emptyTest?null:0,hp_manual_fan:emptyTest?null:0,gas_draw_entity:'',gas_glow:62,electric_power_entity:'',electric_load_entity:'',electric_max_kw:8,electric_glow:60,equipment_mode:'live',equipment_test_running:false,equipment_test_speed:1,equipment_test_position:0,pump_entity:'',tank_entity:'',solar_on_delta:6,solar_off_delta:3,burner_on_temp:35,burner_off_temp:32,power_grid:kind==='power_grid'?HASSStudioPowerGrid.defaults(emptyTest):undefined,radiator:kind==='radiator'?HASSStudioRadiator.defaults(emptyTest):undefined,manifold:kind==='manifold'?HASSStudioManifold.defaults(emptyTest):undefined,energy_storage:kind==='energy_storage'?HASSStudioEnergyStorage.defaults(emptyTest):undefined,inverter:kind==='inverter'?HASSStudioInverter.defaults(emptyTest):undefined,ev_charger:kind==='ev_charger'?HASSStudioEVCharger.defaults(emptyTest):undefined,building:kind==='building'?{...HASSStudioBuilding.defaults(emptyTest),measurement:'aggregate'}:undefined,entities:[],parts:[]};
         if(emptyTest)Object.assign(node,HASSStudioNativeSources.fresh(node));
         if(emptyTest&&kind==='power_grid')node.power_grid.balance_mode='observed';
-        if(emptyTest&&kind==='tank'){node.legacy_panel_migrated=true;node.readouts=[];}
+        if(emptyTest&&['tank','solar'].includes(kind)){node.legacy_panel_migrated=true;node.readouts=[];}
         // New v1 inverter/EV/grid ports reference the body, not the legacy extra panel.
         if(this._studioStandalone&&['inverter','ev_charger','power_grid'].includes(node.type))
           node.energy_port_frame=HASSStudioElectricalGeometry.bodyFrame(node);
@@ -13790,6 +13975,14 @@ const HASSStudioDesignerController=(()=>{
           el.reportValidity?.();return;
         }
         el.setCustomValidity?.('');
+      }else if(selection.type==='node'&&key==='solar_collector_part_id'){
+        if(obj.type!=='solar'||!HASSStudioNativeSources.enabled(obj)||
+          val!==''&&!obj.parts.some(p=>p.kind==='sensor'&&p.id===val))return;
+        obj.solar_collector_part_id=val;
+      }else if(selection.type==='node'&&['solar_collector_entity','solar_delta_entity'].includes(key)){
+        if(obj.type!=='solar'||!HASSStudioNativeSources.enabled(obj)||
+          key==='solar_collector_entity'&&obj.solar_collector_part_id)return;
+        obj[key]=validEntity(val)?val:'';
       }else if(selection.type==='node'&&key==='source_mode'){
          if(!HASSStudioHA.automaticTest(obj)||!HASSStudioTestMigration.supported(obj)||HASSStudioTestMigration.needsReview(obj)||!HASSStudioSourceResolution.validMode(val))return;
          if(HASSStudioSourceResolution.deviceMode(obj)===val)return;
@@ -14141,14 +14334,16 @@ const HASSStudioDesignerController=(()=>{
       else if(key.startsWith('part')&&obj.parts?.[index]){
         const part=obj.parts[index];
         const nativeTank=obj.type==='tank'&&HASSStudioNativeSources.enabled(obj);
+        const nativeParts=['tank','solar'].includes(obj.type)&&HASSStudioNativeSources.enabled(obj);
         if(key.startsWith('partNative_')){
-          if(!nativeTank||el.validity?.badInput||!HASSStudioNativeSources.tankPartEdit(obj,part,key.slice(11),val)){
+          if(!nativeParts||el.validity?.badInput||!HASSStudioNativeSources.partEdit(obj,part,key.slice(11),val)){
             el.setCustomValidity?.(pickLang(this._config,this._hass)==='en'?'Enter a valid TEST value or leave empty.':'Podaj prawidłową wartość TEST lub pozostaw puste pole.');
             el.reportValidity?.();return;
           }
           el.setCustomValidity?.('');
         }
         if(key==='partKind'){
+          if(obj.type==='solar'&&nativeParts)return;
           const kind=['sensor','heater','coil','baffle_horizontal','baffle_vertical','inner_tank'].includes(val)?val:part.kind;
           if(nativeTank&&kind!==part.kind){part.native_tests={};part.entity='';part.power_entity='';}
           part.kind=kind;
@@ -14405,17 +14600,17 @@ const HASSStudioDesignerController=(()=>{
       }
       else if(button.hasAttribute('data-delete-accessory'))obj.accessories.splice(index,1);
       else if(button.hasAttribute('data-delete-entity')){
-        if((obj.type==='distribution_board'||obj.type==='tank'&&obj.legacy_panel_migrated===true)&&HASSStudioReadoutInteraction.enabled(this._config))return;
+        if((obj.type==='distribution_board'||['tank','solar'].includes(obj.type)&&obj.legacy_panel_migrated===true)&&HASSStudioReadoutInteraction.enabled(this._config))return;
         obj.entities.splice(index,1);
       }
       else if(button.dataset.addPart){
         if(obj.parts.length>=40)return;
         const kind=obj.type==='solar'?'sensor':button.dataset.addPart;
         const sensorCount=obj.parts.filter(part=>part.kind==='sensor').length+1;
-        const newPart={id:freshId('i'),kind,label:obj.type==='solar'?'Kolektor':kind==='sensor'?'T'+sensorCount:'',
+        const newPart={id:freshId('i'),kind,label:obj.type==='solar'?(HASSStudioNativeSources.enabled(obj)?'Kolektor '+sensorCount:'Kolektor'):kind==='sensor'?'T'+sensorCount:'',
           side:obj.type==='solar'?'right':'left',height:obj.type==='solar'?80:50,
           display_scale:1,variant:'warmwasser',entity:'',x:50,length:58,width:60,turns:12,power:75,mode:'auto',flow_mode:'auto',flow_direction:'forward',flow_speed:1,permeability:kind==='baffle_horizontal'?.35:0,container:'main',power_entity:''};
-        if(obj.type==='tank'&&HASSStudioNativeSources.enabled(obj))Object.assign(newPart,HASSStudioNativeSources.normalizeTankPart(newPart));
+        if(['tank','solar'].includes(obj.type)&&HASSStudioNativeSources.enabled(obj))Object.assign(newPart,HASSStudioNativeSources.normalizePart(obj,newPart));
         obj.parts.push(newPart);selectedPartId=newPart.id;expandedPartId=newPart.id;
       }else if(button.dataset.addAccessory){
         if(selection.type!=='connection'||obj.type!=='hydraulic'||obj.accessories.length>=20)return;
@@ -14423,7 +14618,7 @@ const HASSStudioDesignerController=(()=>{
         if(this._studioStandalone)Object.assign(accessory,HASSStudioNativeSources.fresh(accessory));
         obj.accessories.push(accessory);
       }else if(button.dataset.action==='entity'){
-        if(obj.type==='distribution_board'&&HASSStudioReadoutInteraction.enabled(this._config))return;
+        if((obj.type==='distribution_board'||['tank','solar'].includes(obj.type)&&obj.legacy_panel_migrated===true)&&HASSStudioReadoutInteraction.enabled(this._config))return;
         if(obj.entities.length>=20)return;
         obj.entities.push({label:'',entity:''});
       }else if(button.dataset.action==='bend'){
@@ -14473,7 +14668,7 @@ const HASSStudioDesignerController=(()=>{
           const model=get(),obj=selectedObject(model);
           selectedPartId=partHit?.dataset.partId||obj?.parts?.[0]?.id||null;
           expandedPartId=selectedPartId;
-          if(partHit){if(obj?.type==='tank'&&HASSStudioNativeSources.enabled(obj))render();else renderProps();return;}
+          if(partHit){if(['tank','solar'].includes(obj?.type)&&HASSStudioNativeSources.enabled(obj))render();else renderProps();return;}
           if(!obj)return;
           const svg=stage.querySelector('svg'),p=point(event,svg);
           if(!beginDrag({type:'node',id:obj.id,offsetX:p.x-obj.x,offsetY:p.y-obj.y,pointer:event.pointerId,
